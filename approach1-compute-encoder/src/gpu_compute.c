@@ -1321,7 +1321,8 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
         gpu_compute_report_cu_topology(ctx);
     }
 
-    if (have_memory_fd && have_dma_buf) {
+    /* BC250_NO_EXPORT=1: bez eksportu DMA-BUF (testy offline na lavapipe). */
+    if (have_memory_fd && have_dma_buf && !getenv("BC250_NO_EXPORT")) {
         ctx->get_memory_fd_khr = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(ctx->device, "vkGetMemoryFdKHR");
     }
 
