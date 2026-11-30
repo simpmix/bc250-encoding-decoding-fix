@@ -3040,6 +3040,72 @@ int gpu_compute_begin_picture(gpu_context_t *ctx, gpu_image_t render_target) {
     return 0;
 }
 
+/* Fill the macroblock-alignment padding of the input picture (e.g. rows
+ * 1080..1087 of a 1920x1088 surface carrying 1080p) by replicating the last
+ * visible row/column, before any shader reads the picture.
+ *
+ * WHY: the caller (Sunshine's GL blit, ffmpeg hwupload) only writes the
+ * visible area. Whatever the padding holds - stale data, zeros (which is
+ * bright green in YUV), or noise - is encoded as real picture content in
+ * the bottom/right macroblock row/column, so those macroblocks spend their
+ * bits and their residual on content the decoder then crops away, and the
+ * visible part of them comes out visibly worse (measured with
+ * tools/drift-harness at 1080p/10 Mb/s: bottom MB row luma PSNR -3.3 dB
+ * with noise padding, -0.7 dB with zero padding, +0.2 dB with replicated
+ * padding, relative to the rest of the picture). Edge replication is also
+ * what software encoders do (x264 pads by replicating the edge). */
+static void pad_replicate_edges(VkCommandBuffer cmd, const gpu_image_t *img,
+                                int width, int height, int vis_w, int vis_h) {
+    if (!img->y_plane || !img->uv_plane || getenv("BC250_NO_PAD")) return;
+    if (vis_w <= 0 || vis_w > width) vis_w = width;
+    if (vis_h <= 0 || vis_h > height) vis_h = height;
+    if (vis_w == width && vis_h == height) return;
+    if (height - vis_h >= 16 || width - vis_w >= 16) return; /* not MB padding */
+
+    VkMemoryBarrier pre = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, NULL, 0, NULL);
+
+    VkImageSubresourceLayers sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    VkImageCopy reg[16];
+    for (int plane = 0; plane < 2; plane++) {
+        VkImage im = plane ? img->uv_plane : img->y_plane;
+        int s = plane ? 2 : 1;               /* NV12 chroma is half size */
+        int w = width / s, h = height / s, vw = vis_w / s, vh = vis_h / s;
+        uint32_t n = 0;
+        /* Right columns first (visible rows only), then bottom rows (full
+         * width) so the bottom-right corner gets the replicated column too.
+         * Regions in one vkCmdCopyImage must not overlap; the two groups are
+         * issued as separate copies with a barrier between them. */
+        for (int x = vw; x < w && n < 16; x++)
+            reg[n++] = (VkImageCopy){ sub, { vw - 1, 0, 0 }, sub, { x, 0, 0 }, { 1, (uint32_t)vh, 1 } };
+        if (n) {
+            vkCmdCopyImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, im, VK_IMAGE_LAYOUT_GENERAL, n, reg);
+            VkMemoryBarrier mid = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 1, &mid, 0, NULL, 0, NULL);
+        }
+        n = 0;
+        for (int y = vh; y < h && n < 16; y++)
+            reg[n++] = (VkImageCopy){ sub, { 0, vh - 1, 0 }, sub, { 0, y, 0 }, { (uint32_t)w, 1, 1 } };
+        if (n) vkCmdCopyImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, im, VK_IMAGE_LAYOUT_GENERAL, n, reg);
+    }
+
+    VkMemoryBarrier post = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &post, 0, NULL, 0, NULL);
+}
+
 int gpu_compute_dispatch_encode_ext(gpu_context_t *ctx, gpu_image_t render_target, int width, int height, int qp, int is_intra, int num_slices, int me_mode, const gpu_mv_t *cpu_mvs) {
     if (!ctx) return -1;
     if (num_slices < 1) num_slices = 1;
@@ -3126,6 +3192,9 @@ int gpu_compute_dispatch_encode_ext(gpu_context_t *ctx, gpu_image_t render_targe
         transition_image_layout(cmd_buf, render_target.uv_plane, render_target.current_layout, VK_IMAGE_LAYOUT_GENERAL);
     }
     render_target.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    pad_replicate_edges(cmd_buf, &render_target, width, height,
+                        (int)ctx->pad_visible_width, (int)ctx->pad_visible_height);
 
     /* Reference image for ME: use recon frame if available, otherwise self */
     VkImageView ref_view = render_target.y_view;

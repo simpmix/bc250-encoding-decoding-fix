@@ -2393,6 +2393,14 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
             gpu_compute_unmap_surface(gpu_ctx, input_memory, unmap_in);
         }
 
+        /* Visible area from the SPS cropping window (left/top crops are not
+         * MB padding and are left alone) - see pad_replicate_edges(). */
+        if (encoder->sps.frame_cropping && encoder->sps.crop_left == 0 && encoder->sps.crop_top == 0) {
+            gpu_ctx->pad_visible_width  = encoder->width  - 2u * encoder->sps.crop_right;
+            gpu_ctx->pad_visible_height = encoder->height - 2u * encoder->sps.crop_bottom;
+        } else {
+            gpu_ctx->pad_visible_width = gpu_ctx->pad_visible_height = 0;
+        }
         gpu_compute_dispatch_encode_ext(gpu_ctx, input_surface, encoder->width, encoder->height,
                                         qp, is_idr ? 1 : 0, num_slices, me_mode, cpu_mvs);
         if (gpu_compute_end_picture(gpu_ctx) == 0) {
