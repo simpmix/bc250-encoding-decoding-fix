@@ -2102,6 +2102,26 @@ void h264_encoder_set_cropping(h264_encoder_t *encoder, int enable,
     encoder->sps.crop_bottom = enable ? bottom : 0;
 }
 
+void h264_encoder_set_video_signal_from_sps(h264_encoder_t *encoder, const uint8_t *data, size_t size) {
+    if (!encoder) return;
+    h264_sps_t t = encoder->sps;
+    if (h264_parse_sps_video_signal(data, size, &t)) {
+        if (!encoder->sps.video_signal_type_present ||
+            encoder->sps.video_full_range != t.video_full_range ||
+            encoder->sps.matrix_coefficients != t.matrix_coefficients)
+            fprintf(stderr, "[bc250-h264] VUI from client SPS: range=%s primaries=%u transfer=%u matrix=%u\n",
+                    t.video_full_range ? "full" : "limited", t.colour_primaries,
+                    t.transfer_characteristics, t.matrix_coefficients);
+        encoder->sps.video_signal_type_present = true;
+        encoder->sps.video_format = t.video_format;
+        encoder->sps.video_full_range = t.video_full_range;
+        encoder->sps.colour_description_present = t.colour_description_present;
+        encoder->sps.colour_primaries = t.colour_primaries;
+        encoder->sps.transfer_characteristics = t.transfer_characteristics;
+        encoder->sps.matrix_coefficients = t.matrix_coefficients;
+    }
+}
+
 void h264_encoder_set_num_slices(h264_encoder_t *encoder, int num_slices) {
     if (encoder && num_slices >= 1 && num_slices <= 16) {
         encoder->num_slices = num_slices;
