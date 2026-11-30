@@ -2690,7 +2690,22 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
          * case where the wait itself fails even though the submit
          * succeeded. Folded into the same condition so either failure takes
          * the same safe fallback. */
-        if (gpu_compute_sync_slot(gpu_ctx, pending->gpu_slot) == 0) {
+        /* BC250_DEBUG_FAKE_TIMEOUT=N[,M...]: treat frame N's GPU wait as
+         * timed out (the work still completes in the background, as after a
+         * real timeout) - for testing the resync path deterministically. */
+        bool fake_timeout = false;
+        {
+            const char *ft = getenv("BC250_DEBUG_FAKE_TIMEOUT");
+            if (ft) {
+                for (const char *q = ft; *q; ) {
+                    char *end; long v = strtol(q, &end, 10);
+                    if (end == q) break;
+                    if (v == (long)encoder->frame_count) fake_timeout = true;
+                    q = (*end == ',') ? end + 1 : end;
+                }
+            }
+        }
+        if (!fake_timeout && gpu_compute_sync_slot(gpu_ctx, pending->gpu_slot) == 0) {
             double last_gpu_lat = gpu_compute_get_last_latency_ms(gpu_ctx);
             if (!is_idr) {
                 dynamic_governor_update(&encoder->governor, last_gpu_lat);
@@ -3031,6 +3046,23 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
             if (timeout_ms < 16.0) timeout_ms = 20.0;
             if (!is_idr) {
                 dynamic_governor_update(&encoder->governor, timeout_ms);
+            }
+            /* This frame goes out without its GPU results (P_Skip), but the
+             * GPU work it submitted is still running and will still write
+             * the reconstruction - the encoder's reference then no longer
+             * matches the decoder's, and nothing ever resyncs them (Sunshine
+             * sends IDRs only on request). Same after a GPU ring reset,
+             * which can leave the reference corrupted. Force the next frame
+             * to be an IDR so the client resynchronises within a frame.
+             * drift-harness on lavapipe with forced fence timeouts: without
+             * this the whole stream stayed desynchronised (~11 dB vs source);
+             * with it, each timeout costs one skipped frame. */
+            encoder->force_idr = true;
+            {
+                static unsigned resync_logs = 0;
+                if (resync_logs++ < 20)
+                    fprintf(stderr, "[bc250-h264] GPU sync failed on frame %u - forcing IDR to resync the reference\n",
+                            encoder->frame_count);
             }
         }
     } else {
