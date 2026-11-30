@@ -2233,6 +2233,8 @@ void h264_encoder_set_quality_level(h264_encoder_t *encoder, uint32_t quality_le
     if (encoder) {
         if (quality_level < 1) quality_level = 1;
         if (quality_level > 7) quality_level = 7;
+        if (encoder->quality_level != quality_level)
+            fprintf(stderr, "[bc250-h264] quality_level %u -> %u\n", encoder->quality_level, quality_level);
         encoder->quality_level = quality_level;
         rc_set_quality_level(&encoder->rc, quality_level);
     }
@@ -3313,11 +3315,15 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
                 /* See mb_has_any_chroma_nonzero()'s doc comment: a P_Skip MB
                  * must have zero residual for chroma too, not just luma. */
                 bool zero_chroma_residual = (quant_levels && dc_coeff) ? (mb_has_any_chroma_nonzero(quant_levels, dc_coeff, nz_masks, mb) == 0) : true;
-                if (encoder->quality_level >= 5 && zero_luma_residual && !zero_chroma_residual && dc_coeff) {
-                    if (abs(dc_coeff[mb * 2 + 0]) <= 1 && abs(dc_coeff[mb * 2 + 1]) <= 1) {
-                        zero_chroma_residual = true;
-                    }
-                }
+                /* No "small chroma DC is as good as zero" shortcut here (there
+                 * used to be one at quality_level >= 5): the GPU reconstruction
+                 * has already added that chroma residual, so coding the MB as
+                 * P_Skip makes the decoder's picture differ from the encoder's
+                 * reference. The difference compounds frame to frame and resets
+                 * whenever the MB is coded again - visible as colours slowly
+                 * drifting and snapping back ("breathing") on near-static
+                 * content. drift-harness: QL=7 -> chroma mismatch from frame 2,
+                 * thousands of samples by frame 7; without it, bit-exact. */
                 bool mv_matches_predictor = true;
                 if (mvs) {
                     int pred_x, pred_y;
@@ -3424,11 +3430,15 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
                      * MB must have zero residual for chroma too, not just
                      * luma. */
                     bool zero_chroma_residual = (quant_levels && dc_coeff) ? (mb_has_any_chroma_nonzero(quant_levels, dc_coeff, nz_masks, mb) == 0) : true;
-                    if (encoder->quality_level >= 5 && zero_luma_residual && !zero_chroma_residual && dc_coeff) {
-                        if (abs(dc_coeff[mb * 2 + 0]) <= 1 && abs(dc_coeff[mb * 2 + 1]) <= 1) {
-                            zero_chroma_residual = true;
-                        }
-                    }
+                    /* No "small chroma DC is as good as zero" shortcut here (there
+                     * used to be one at quality_level >= 5): the GPU reconstruction
+                     * has already added that chroma residual, so coding the MB as
+                     * P_Skip makes the decoder's picture differ from the encoder's
+                     * reference. The difference compounds frame to frame and resets
+                     * whenever the MB is coded again - visible as colours slowly
+                     * drifting and snapping back ("breathing") on near-static
+                     * content. drift-harness: QL=7 -> chroma mismatch from frame 2,
+                     * thousands of samples by frame 7; without it, bit-exact. */
                     bool mv_matches_predictor = true;
                     if (mvs) {
                         int pred_x, pred_y;
