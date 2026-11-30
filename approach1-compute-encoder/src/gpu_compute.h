@@ -156,6 +156,9 @@ typedef struct bc250_gpu_context {
     /* Encoding Buffers */
     VkBuffer mv_buffer;
     VkDeviceMemory mv_memory;
+    /* deblock_filter.comp row-progress counters (one uint per MB row). */
+    VkBuffer deblock_progress_buffer;
+    VkDeviceMemory deblock_progress_memory;
     
     VkBuffer residual_buffer;
     VkDeviceMemory residual_memory;
