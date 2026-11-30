@@ -3587,6 +3587,15 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
                 qp, encoder->rc.measured_fps, encoder->rc.target_bits_per_frame);
     }
 
+    /* BC250_DUMP_BITSTREAM=<file>: append every coded frame (diagnosis of
+     * live sessions: decode it and compare with BC250_DUMP_RECON_FRAMES). */
+    {
+        const char *bsf = getenv("BC250_DUMP_BITSTREAM");
+        if (bsf && total_written > 0) {
+            FILE *df = fopen(bsf, "ab");
+            if (df) { fwrite(output_buf, 1, total_written, df); fclose(df); }
+        }
+    }
     return (int)total_written;
 }
 

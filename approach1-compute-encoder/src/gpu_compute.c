@@ -4115,6 +4115,14 @@ void gpu_compute_debug_dump_recon(gpu_context_t *ctx, int width, int height) {
     if (!ctx || ctx->recon_image.y_plane == VK_NULL_HANDLE || width <= 0 || height <= 0) return;
 
     static int dump_frame_index = 0;
+    /* BC250_DUMP_START / BC250_DUMP_COUNT: dump only frames
+     * [start, start+count) - a live session at 60 fps would otherwise write
+     * ~180 MB/s. Files keep the absolute frame index in their name. */
+    {
+        const char *st = getenv("BC250_DUMP_START"), *ct = getenv("BC250_DUMP_COUNT");
+        int s0 = st ? atoi(st) : 0, c0 = ct ? atoi(ct) : -1;
+        if (dump_frame_index < s0 || (c0 >= 0 && dump_frame_index >= s0 + c0)) { dump_frame_index++; return; }
+    }
 
     size_t y_size = (size_t)width * height;
     size_t uv_size = (size_t)width * (height / 2);
