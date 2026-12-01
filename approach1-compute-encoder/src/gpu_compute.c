@@ -2968,10 +2968,16 @@ static uint64_t get_fence_timeout_ns(void) {
         if (ms == 0) return UINT64_MAX;
     }
     if (is_live_caller()) {
-        /* Live streaming deadline protection: 16ms max fence wait (1 frame @ 60fps).
-         * Prevents heavy GPU-saturating 3D titles (e.g. RDR 2 benchmark) from stalling
-         * the encoder thread for 200ms behind graphics queues. */
-        return 16000000ULL;
+        /* Live streaming deadline protection - 50 ms, not one 60 fps frame
+         * (16 ms). On the BC-250 the encoder has no queue of its own: RADV
+         * exposes no compute queue on GFX1013 (Mesa ac_gpu_info.c: "GFX1013
+         * is known to have broken compute queue"), so encode work waits
+         * behind the game's frame on the graphics ring. With 16 ms any game
+         * frame over 16 ms timed the encoder out (P_Skip + forced IDR, which
+         * is heavier and timed out again - 19 in a row were seen live).
+         * 50 ms still bounds a stall (e.g. RDR 2's 200 ms) and gave
+         * noticeably fewer hitches live. BC250_GPU_TIMEOUT_MS overrides. */
+        return 50000000ULL;
     }
     return UINT64_MAX;
 }
