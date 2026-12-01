@@ -113,6 +113,17 @@ typedef struct h264_sps {
     bool     timing_info_present;
     uint32_t num_units_in_tick;    /* For framerate signaling */
     uint32_t time_scale;
+    /* VUI video_signal_type (E.1.1): range and colour description, so the
+     * client interprets the samples the way the caller produced them
+     * (Sunshine: full/JPEG range, Rec. 601/709). Absent = decoders assume
+     * limited range, which makes full-range content look too dark. */
+    bool     video_signal_type_present;
+    uint8_t  video_format;               /* 5 = unspecified */
+    bool     video_full_range;
+    bool     colour_description_present;
+    uint8_t  colour_primaries;
+    uint8_t  transfer_characteristics;
+    uint8_t  matrix_coefficients;
 } h264_sps_t;
 
 /**
@@ -312,6 +323,11 @@ void h264_sps_default(h264_sps_t *sps, uint32_t width, uint32_t height,
 
 /** Fill a PPS struct with sensible defaults. */
 void h264_pps_default(h264_pps_t *pps, uint8_t sps_id, bool cabac, int32_t qp);
+
+/* Parses the VUI video_signal_type of an Annex-B H.264 SPS (e.g. the packed
+ * sequence header a VA-API client such as ffmpeg supplies) into sps's
+ * video_signal_* / colour_* fields. Returns 1 if found, 0 otherwise. */
+int h264_parse_sps_video_signal(const uint8_t *data, size_t size, h264_sps_t *sps);
 
 #ifdef __cplusplus
 }

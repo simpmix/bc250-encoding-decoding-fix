@@ -231,6 +231,11 @@ static void update_storage_image_descriptor(VkDevice device, VkDescriptorSet set
 }
 
 static int allocate_encoding_buffers(gpu_context_t *ctx, uint32_t width, uint32_t height) {
+    if (ctx->deblock_progress_buffer) {
+        vkDestroyBuffer(ctx->device, ctx->deblock_progress_buffer, NULL);
+        vkFreeMemory(ctx->device, ctx->deblock_progress_memory, NULL);
+        ctx->deblock_progress_buffer = VK_NULL_HANDLE;
+    }
     if (ctx->mv_buffer) {
         vkDestroyBuffer(ctx->device, ctx->mv_buffer, NULL);
         vkFreeMemory(ctx->device, ctx->mv_memory, NULL);
@@ -381,6 +386,7 @@ static int allocate_encoding_buffers(gpu_context_t *ctx, uint32_t width, uint32_
      * theoretical one - it was already happening on v0.3.0. */
     int rc = 0;
     rc |= create_buffer_with_memory(ctx, mv_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ctx->mv_buffer, &ctx->mv_memory);
+    rc |= create_buffer_with_memory(ctx, (VkDeviceSize)height_in_mbs * sizeof(uint32_t) + 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ctx->deblock_progress_buffer, &ctx->deblock_progress_memory);
     rc |= create_buffer_with_memory(ctx, residual_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ctx->residual_buffer, &ctx->residual_memory);
     rc |= create_buffer_with_memory(ctx, residual_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ctx->pred_buffer, &ctx->pred_memory);
     /* coeff_buffer no longer needs TRANSFER_SRC: it is consumed on the GPU
@@ -503,6 +509,8 @@ static int allocate_encoding_buffers(gpu_context_t *ctx, uint32_t width, uint32_
      * vectors, used for that section's motion-vector-difference test. */
     update_storage_buffer_descriptor(ctx->device, ctx->deblock_desc_set, 1, ctx->quant_levels_buffer, quant_levels_size);
     update_storage_buffer_descriptor(ctx->device, ctx->deblock_desc_set, 2, ctx->mv_buffer, mv_size);
+    update_storage_buffer_descriptor(ctx->device, ctx->deblock_desc_set, 4, ctx->deblock_progress_buffer, (VkDeviceSize)height_in_mbs * sizeof(uint32_t) + 64);
+    update_storage_buffer_descriptor(ctx->device, ctx->deblock_desc_set, 5, ctx->nz_count_buffer, nz_count_size);
 
     update_storage_buffer_descriptor(ctx->device, ctx->entropy_desc_set, 0, ctx->quant_levels_buffer, quant_levels_size);
     update_storage_buffer_descriptor(ctx->device, ctx->entropy_desc_set, 1, ctx->entropy_buffer, entropy_size);
@@ -1313,7 +1321,8 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
         gpu_compute_report_cu_topology(ctx);
     }
 
-    if (have_memory_fd && have_dma_buf) {
+    /* BC250_NO_EXPORT=1: bez eksportu DMA-BUF (testy offline na lavapipe). */
+    if (have_memory_fd && have_dma_buf && !getenv("BC250_NO_EXPORT")) {
         ctx->get_memory_fd_khr = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(ctx->device, "vkGetMemoryFdKHR");
     }
 
@@ -1453,9 +1462,12 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
     VkDescriptorSetLayoutBinding deblock_bindings[] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},  /* recon CbCr - chroma deblocking */
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},  /* per-row progress counters */
+        {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}   /* nz_count_buffer (per-block nonzero mask) */
     };
-    VkDescriptorSetLayoutCreateInfo deblock_layout_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = deblock_bindings };
+    VkDescriptorSetLayoutCreateInfo deblock_layout_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = deblock_bindings };
     vkCreateDescriptorSetLayout(ctx->device, &deblock_layout_info, NULL, &ctx->deblock_desc_layout);
 
     VkDescriptorSetLayoutBinding entropy_bindings[] = {
@@ -1834,6 +1846,7 @@ void bc250_gpu_destroy(bc250_gpu_context_t *ctx) {
     if (ctx->desc_pool) vkDestroyDescriptorPool(ctx->device, ctx->desc_pool, NULL);
 
     if (ctx->mv_buffer) { vkDestroyBuffer(ctx->device, ctx->mv_buffer, NULL); vkFreeMemory(ctx->device, ctx->mv_memory, NULL); }
+    if (ctx->deblock_progress_buffer) { vkDestroyBuffer(ctx->device, ctx->deblock_progress_buffer, NULL); vkFreeMemory(ctx->device, ctx->deblock_progress_memory, NULL); }
     if (ctx->residual_buffer) { vkDestroyBuffer(ctx->device, ctx->residual_buffer, NULL); vkFreeMemory(ctx->device, ctx->residual_memory, NULL); }
     if (ctx->pred_buffer) { vkDestroyBuffer(ctx->device, ctx->pred_buffer, NULL); vkFreeMemory(ctx->device, ctx->pred_memory, NULL); }
     if (ctx->coeff_buffer) { vkDestroyBuffer(ctx->device, ctx->coeff_buffer, NULL); vkFreeMemory(ctx->device, ctx->coeff_memory, NULL); }
@@ -2955,10 +2968,16 @@ static uint64_t get_fence_timeout_ns(void) {
         if (ms == 0) return UINT64_MAX;
     }
     if (is_live_caller()) {
-        /* Live streaming deadline protection: 16ms max fence wait (1 frame @ 60fps).
-         * Prevents heavy GPU-saturating 3D titles (e.g. RDR 2 benchmark) from stalling
-         * the encoder thread for 200ms behind graphics queues. */
-        return 16000000ULL;
+        /* Live streaming deadline protection - 50 ms, not one 60 fps frame
+         * (16 ms). On the BC-250 the encoder has no queue of its own: RADV
+         * exposes no compute queue on GFX1013 (Mesa ac_gpu_info.c: "GFX1013
+         * is known to have broken compute queue"), so encode work waits
+         * behind the game's frame on the graphics ring. With 16 ms any game
+         * frame over 16 ms timed the encoder out (P_Skip + forced IDR, which
+         * is heavier and timed out again - 19 in a row were seen live).
+         * 50 ms still bounds a stall (e.g. RDR 2's 200 ms) and gave
+         * noticeably fewer hitches live. BC250_GPU_TIMEOUT_MS overrides. */
+        return 50000000ULL;
     }
     return UINT64_MAX;
 }
@@ -3038,6 +3057,72 @@ int gpu_compute_begin_picture(gpu_context_t *ctx, gpu_image_t render_target) {
     vkBeginCommandBuffer(ctx->cmd_bufs[ctx->current_buf], &begin_info);
 
     return 0;
+}
+
+/* Fill the macroblock-alignment padding of the input picture (e.g. rows
+ * 1080..1087 of a 1920x1088 surface carrying 1080p) by replicating the last
+ * visible row/column, before any shader reads the picture.
+ *
+ * WHY: the caller (Sunshine's GL blit, ffmpeg hwupload) only writes the
+ * visible area. Whatever the padding holds - stale data, zeros (which is
+ * bright green in YUV), or noise - is encoded as real picture content in
+ * the bottom/right macroblock row/column, so those macroblocks spend their
+ * bits and their residual on content the decoder then crops away, and the
+ * visible part of them comes out visibly worse (measured with
+ * tools/drift-harness at 1080p/10 Mb/s: bottom MB row luma PSNR -3.3 dB
+ * with noise padding, -0.7 dB with zero padding, +0.2 dB with replicated
+ * padding, relative to the rest of the picture). Edge replication is also
+ * what software encoders do (x264 pads by replicating the edge). */
+static void pad_replicate_edges(VkCommandBuffer cmd, const gpu_image_t *img,
+                                int width, int height, int vis_w, int vis_h) {
+    if (!img->y_plane || !img->uv_plane || getenv("BC250_NO_PAD")) return;
+    if (vis_w <= 0 || vis_w > width) vis_w = width;
+    if (vis_h <= 0 || vis_h > height) vis_h = height;
+    if (vis_w == width && vis_h == height) return;
+    if (height - vis_h >= 16 || width - vis_w >= 16) return; /* not MB padding */
+
+    VkMemoryBarrier pre = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, NULL, 0, NULL);
+
+    VkImageSubresourceLayers sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    VkImageCopy reg[16];
+    for (int plane = 0; plane < 2; plane++) {
+        VkImage im = plane ? img->uv_plane : img->y_plane;
+        int s = plane ? 2 : 1;               /* NV12 chroma is half size */
+        int w = width / s, h = height / s, vw = vis_w / s, vh = vis_h / s;
+        uint32_t n = 0;
+        /* Right columns first (visible rows only), then bottom rows (full
+         * width) so the bottom-right corner gets the replicated column too.
+         * Regions in one vkCmdCopyImage must not overlap; the two groups are
+         * issued as separate copies with a barrier between them. */
+        for (int x = vw; x < w && n < 16; x++)
+            reg[n++] = (VkImageCopy){ sub, { vw - 1, 0, 0 }, sub, { x, 0, 0 }, { 1, (uint32_t)vh, 1 } };
+        if (n) {
+            vkCmdCopyImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, im, VK_IMAGE_LAYOUT_GENERAL, n, reg);
+            VkMemoryBarrier mid = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 1, &mid, 0, NULL, 0, NULL);
+        }
+        n = 0;
+        for (int y = vh; y < h && n < 16; y++)
+            reg[n++] = (VkImageCopy){ sub, { 0, vh - 1, 0 }, sub, { 0, y, 0 }, { (uint32_t)w, 1, 1 } };
+        if (n) vkCmdCopyImage(cmd, im, VK_IMAGE_LAYOUT_GENERAL, im, VK_IMAGE_LAYOUT_GENERAL, n, reg);
+    }
+
+    VkMemoryBarrier post = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &post, 0, NULL, 0, NULL);
 }
 
 int gpu_compute_dispatch_encode_ext(gpu_context_t *ctx, gpu_image_t render_target, int width, int height, int qp, int is_intra, int num_slices, int me_mode, const gpu_mv_t *cpu_mvs) {
@@ -3127,6 +3212,9 @@ int gpu_compute_dispatch_encode_ext(gpu_context_t *ctx, gpu_image_t render_targe
     }
     render_target.current_layout = VK_IMAGE_LAYOUT_GENERAL;
 
+    pad_replicate_edges(cmd_buf, &render_target, width, height,
+                        (int)ctx->pad_visible_width, (int)ctx->pad_visible_height);
+
     /* Reference image for ME: use recon frame if available, otherwise self */
     VkImageView ref_view = render_target.y_view;
     if (ctx->has_recon_frame && ctx->recon_image.y_view != VK_NULL_HANDLE) {
@@ -3175,6 +3263,9 @@ int gpu_compute_dispatch_encode_ext(gpu_context_t *ctx, gpu_image_t render_targe
      * handle, not populated contents, at update time. */
     if (ctx->recon_image.y_view != VK_NULL_HANDLE) {
         update_storage_image_descriptor(ctx->device, ctx->deblock_desc_set, 0, ctx->recon_image.y_view);
+    }
+    if (ctx->recon_image.uv_view != VK_NULL_HANDLE) {
+        update_storage_image_descriptor(ctx->device, ctx->deblock_desc_set, 3, ctx->recon_image.uv_view);
     }
 
     /* Transition recon_image to GENERAL up front, before reconstruct.comp's
@@ -3396,17 +3487,27 @@ int gpu_compute_dispatch_encode_ext(gpu_context_t *ctx, gpu_image_t render_targe
         vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->deblock_pipeline);
         vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->deblock_layout, 0, 1, &ctx->deblock_desc_set, 0, NULL);
 
-        uint32_t pc_deblock[9];
+        /* ONE dispatch, one workgroup per MB row, each row walking left to
+         * right and waiting (row-progress counters, zeroed here) until the
+         * row above is two MBs ahead - the spec's MB order without draining
+         * the GPU between steps. See deblock_filter.comp's header. A
+         * dispatch per diagonal wave (254 at 1080p, a barrier after each)
+         * was also bit-exact but cost ~15 ms of GPU per 1080p frame. */
+        vkCmdFillBuffer(cmd_buf, ctx->deblock_progress_buffer, 0, VK_WHOLE_SIZE, 0);
+        VkMemoryBarrier fill_bar = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+        vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &fill_bar, 0, NULL, 0, NULL);
+        uint32_t pc_deblock[10];
         memcpy(pc_deblock, pc, sizeof(uint32_t) * 8);
-
-        pc_deblock[8] = 0; /* pass 0: vertical edges */
+        /* Bounded-wait limit for the row walkers (see the shader): ~seconds
+         * on the BC-250, unlimited elsewhere (lavapipe rows legitimately
+         * wait far longer than 4M polls). */
+        pc_deblock[8] = (ctx->dev_props.deviceID == BC250_DEVICE_ID) ? 4000000u : 0xFFFFFFFFu;
+        pc_deblock[9] = 0;
         vkCmdPushConstants(cmd_buf, ctx->deblock_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_deblock), pc_deblock);
-        vkCmdDispatch(cmd_buf, width_mbs, height_mbs, 1);
-        insert_compute_barrier(cmd_buf);
-
-        pc_deblock[8] = 1; /* pass 1: horizontal edges */
-        vkCmdPushConstants(cmd_buf, ctx->deblock_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_deblock), pc_deblock);
-        vkCmdDispatch(cmd_buf, width_mbs, height_mbs, 1);
+        vkCmdDispatch(cmd_buf, height_mbs, 1, 1);
         insert_compute_barrier(cmd_buf);
     }
     if (ctx->perf_stats_enabled) {
@@ -4020,6 +4121,14 @@ void gpu_compute_debug_dump_recon(gpu_context_t *ctx, int width, int height) {
     if (!ctx || ctx->recon_image.y_plane == VK_NULL_HANDLE || width <= 0 || height <= 0) return;
 
     static int dump_frame_index = 0;
+    /* BC250_DUMP_START / BC250_DUMP_COUNT: dump only frames
+     * [start, start+count) - a live session at 60 fps would otherwise write
+     * ~180 MB/s. Files keep the absolute frame index in their name. */
+    {
+        const char *st = getenv("BC250_DUMP_START"), *ct = getenv("BC250_DUMP_COUNT");
+        int s0 = st ? atoi(st) : 0, c0 = ct ? atoi(ct) : -1;
+        if (dump_frame_index < s0 || (c0 >= 0 && dump_frame_index >= s0 + c0)) { dump_frame_index++; return; }
+    }
 
     size_t y_size = (size_t)width * height;
     size_t uv_size = (size_t)width * (height / 2);

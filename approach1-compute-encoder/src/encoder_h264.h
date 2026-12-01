@@ -164,6 +164,11 @@ void h264_encoder_set_gop_size(h264_encoder_t *encoder, uint32_t gop_size);
  * Offsets are in the bitstream's own units (CropUnitX/CropUnitY - for 4:2:0
  * frame-only that is 2 luma samples each), i.e. exactly as the syntax element
  * is coded, so they are passed through unscaled. */
+/* Takes the VUI colour signalling (range, primaries, transfer, matrix) from
+ * an Annex-B SPS supplied by the client (VA packed sequence header), so the
+ * stream carries what the caller actually produced. */
+void h264_encoder_set_video_signal_from_sps(h264_encoder_t *encoder, const uint8_t *data, size_t size);
+
 void h264_encoder_set_cropping(h264_encoder_t *encoder, int enable,
                                uint32_t left, uint32_t right,
                                uint32_t top, uint32_t bottom);
