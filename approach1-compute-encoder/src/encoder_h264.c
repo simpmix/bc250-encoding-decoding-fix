@@ -135,6 +135,9 @@ struct h264_encoder {
     uint32_t idr_pic_id;        /* Increments at each IDR */
     int poc;                    /* Picture order count */
     bool force_idr;             /* Dynamic keyframe request flag */
+    bool resync_idr;            /* Internal keyframe request after GPU sync timeout */
+    bool last_gpu_submitted;    /* Whether the most recent submit put GPU work in flight */
+    int  last_gpu_slot;         /* GPU slot for last_gpu_submitted, or -1 */
 
     /* Parameters */
     h264_sps_t sps;
@@ -1832,6 +1835,9 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
     encoder->gop_size = encoder->fps; /* 1-second default keyframe interval */
     encoder->dpb_max = 16;
     encoder->force_idr = false;
+    encoder->resync_idr = false;
+    encoder->last_gpu_submitted = false;
+    encoder->last_gpu_slot = -1;
     encoder->num_slices = 1;
     const char *slice_env = getenv("BC250_SLICES_PER_FRAME");
     if (slice_env) {
@@ -2050,6 +2056,10 @@ void h264_encoder_force_idr(h264_encoder_t *encoder) {
     if (encoder) {
         encoder->force_idr = true;
     }
+}
+
+int h264_encoder_last_gpu_slot(const h264_encoder_t *encoder) {
+    return (encoder && encoder->last_gpu_submitted) ? encoder->last_gpu_slot : -1;
 }
 
 void h264_encoder_set_bitrate(h264_encoder_t *encoder, uint32_t bitrate_bps) {
@@ -2289,9 +2299,16 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
     if (!encoder || !pending) return -1;
 
     memset(pending, 0, sizeof(*pending));
+    encoder->last_gpu_submitted = false;
+    encoder->last_gpu_slot = -1;
 
-    bool is_idr = (encoder->frame_count % encoder->gop_size == 0) || encoder->force_idr;
+    governor_tier_t tier = dynamic_governor_get_tier(&encoder->governor);
+    bool explicit_idr = (encoder->frame_count % encoder->gop_size == 0) || encoder->force_idr;
+    /* Defer timeout-triggered resync IDR while in Tier 3 failover so the GPU
+     * gets a cooldown P_Skip frame instead of looping heavy IDR dispatches. */
+    bool is_idr = explicit_idr || (encoder->resync_idr && tier != GOV_TIER_3_FAILOVER);
     encoder->force_idr = false;
+    if (is_idr) encoder->resync_idr = false;
 
     if (is_idr) {
         encoder->frame_num = 0;
@@ -2316,8 +2333,6 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
     pending->is_idr     = is_idr;
     pending->qp         = qp;
     pending->num_slices = num_slices;
-
-    governor_tier_t tier = dynamic_governor_get_tier(&encoder->governor);
 
     /* Dynamic Governor Tier 3: Emergency Failover.
      * When GPU is in severe lockup/contention (>15.5ms), skip submitting new GPU work
@@ -2436,6 +2451,8 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
             /* Captured HERE, not read back at finish time: this is the frame
              * whose data the matching finish must wait on and read. */
             pending->gpu_slot = gpu_compute_submitted_slot(gpu_ctx);
+            encoder->last_gpu_submitted = true;
+            encoder->last_gpu_slot = pending->gpu_slot;
         }
     }
 
@@ -2520,8 +2537,11 @@ static int encode_frame_x264(h264_encoder_t *encoder, bc250_gpu_context_t *gpu_c
         .cbr_intent = encoder->cbr_intent,
         .live = is_live_caller(),
     };
-    const bool idr = encoder->force_idr;
+    encoder->last_gpu_submitted = false;
+    encoder->last_gpu_slot = -1;
+    const bool idr = encoder->force_idr || encoder->resync_idr;
     encoder->force_idr = false;
+    encoder->resync_idr = false;
     int n = h264_x264_encode(encoder->x264, &cfg,
                              encoder->x264_y, (int)w, encoder->x264_uv, (int)w,
                              idr, cfg.rc_mode == RC_CQP ? encoder->rc.current_qp : 0,
@@ -3067,7 +3087,7 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
              * drift-harness on lavapipe with forced fence timeouts: without
              * this the whole stream stayed desynchronised (~11 dB vs source);
              * with it, each timeout costs one skipped frame. */
-            encoder->force_idr = true;
+            encoder->resync_idr = true;
             {
                 static unsigned resync_logs = 0;
                 if (resync_logs++ < 20)
@@ -3685,8 +3705,9 @@ int h264_encoder_encode_raw(h264_encoder_t *encoder,
     (void)uv_plane; (void)uv_pitch;
     if (!encoder || !output_buf || !y_plane) return -1;
 
-    bool is_idr = (encoder->frame_count % encoder->gop_size == 0) || encoder->force_idr;
+    bool is_idr = (encoder->frame_count % encoder->gop_size == 0) || encoder->force_idr || encoder->resync_idr;
     encoder->force_idr = false;
+    encoder->resync_idr = false;
 
     if (is_idr) {
         encoder->frame_num = 0;

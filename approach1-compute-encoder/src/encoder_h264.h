@@ -130,6 +130,11 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
 void h264_encoder_force_idr(h264_encoder_t *encoder);
 
 /**
+ * h264_encoder_last_gpu_slot - Return GPU slot submitted by the last encode call, or -1
+ */
+int h264_encoder_last_gpu_slot(const h264_encoder_t *encoder);
+
+/**
  * h264_encoder_set_bitrate - Dynamically adjust target bitrate
  */
 void h264_encoder_set_bitrate(h264_encoder_t *encoder, uint32_t bitrate_bps);
