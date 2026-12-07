@@ -801,6 +801,60 @@ int main(void) {
         ctx.vtable->vaDestroyBuffer(&ctx, crop_coded);
         ctx.vtable->vaDestroyContext(&ctx, crop_ctx);
 
+        /* A deliberately tiny caller-coded-buffer request must not turn a
+         * high-entropy frame into an empty successful output. The driver
+         * sizes the backing store for the worst case even when the caller
+         * asked for only 512 bytes. */
+        VAImage noise_img;
+        memset(&noise_img, 0, sizeof(noise_img));
+        assert(ctx.vtable->vaCreateImage(&ctx, &fmt, 320, 180, &noise_img) == VA_STATUS_SUCCESS);
+        void *noise_ptr = NULL;
+        assert(ctx.vtable->vaMapBuffer(&ctx, noise_img.buf, &noise_ptr) == VA_STATUS_SUCCESS && noise_ptr);
+        uint8_t *ny = (uint8_t *)noise_ptr + noise_img.offsets[0];
+        uint8_t *nuv = (uint8_t *)noise_ptr + noise_img.offsets[1];
+        for (int r = 0; r < 180; r++)
+            for (int c = 0; c < 320; c++)
+                ny[r * noise_img.pitches[0] + c] = (uint8_t)((c * 37 + r * 91 + ((c * r) >> 3)) & 0xff);
+        for (int r = 0; r < 90; r++)
+            for (int c = 0; c < 320; c++)
+                nuv[r * noise_img.pitches[1] + c] = (uint8_t)((c * 19 + r * 53 + ((c * r) >> 2)) & 0xff);
+        ctx.vtable->vaUnmapBuffer(&ctx, noise_img.buf);
+        assert(ctx.vtable->vaPutImage(&ctx, crop_surfs[1], noise_img.image_id,
+                                      0, 0, 320, 180, 0, 0, 320, 180) == VA_STATUS_SUCCESS);
+        ctx.vtable->vaDestroyImage(&ctx, noise_img.image_id);
+
+        VAContextID small_ctx = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateContext(&ctx, config_id, 320, 180, VA_PROGRESSIVE,
+                                           &crop_surfs[1], 1, &small_ctx) == VA_STATUS_SUCCESS);
+        VABufferID small_coded = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, small_ctx, VAEncCodedBufferType, 512, 1, NULL, &small_coded) == VA_STATUS_SUCCESS);
+        assert(drv_data->buffers[small_coded].size >= 320u * 180u * 4u + 65536u);
+
+        VAEncPictureParameterBufferH264 small_pic;
+        memset(&small_pic, 0, sizeof(small_pic));
+        small_pic.coded_buf = small_coded;
+        small_pic.pic_init_qp = 12;
+        small_pic.pic_fields.bits.idr_pic_flag = 1;
+        VABufferID small_pic_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, small_ctx, VAEncPictureParameterBufferType,
+                                          sizeof(small_pic), 1, &small_pic, &small_pic_buf) == VA_STATUS_SUCCESS);
+        setenv("BC250_FORCE_QP", "12", 1);
+        assert(ctx.vtable->vaBeginPicture(&ctx, small_ctx, crop_surfs[1]) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaRenderPicture(&ctx, small_ctx, &small_pic_buf, 1) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaEndPicture(&ctx, small_ctx) == VA_STATUS_SUCCESS);
+        unsetenv("BC250_FORCE_QP");
+        assert(ctx.vtable->vaSyncSurface(&ctx, crop_surfs[1]) == VA_STATUS_SUCCESS);
+
+        void *mapped_small = NULL;
+        assert(ctx.vtable->vaMapBuffer(&ctx, small_coded, &mapped_small) == VA_STATUS_SUCCESS && mapped_small);
+        const VACodedBufferSegment *small_seg = (const VACodedBufferSegment *)mapped_small;
+        assert(small_seg->size > 512 && small_seg->buf != NULL);
+        ctx.vtable->vaUnmapBuffer(&ctx, small_coded);
+
+        ctx.vtable->vaDestroyBuffer(&ctx, small_pic_buf);
+        ctx.vtable->vaDestroyBuffer(&ctx, small_coded);
+        ctx.vtable->vaDestroyContext(&ctx, small_ctx);
+
         /* Verify Tier 3 failover skips GPU submission and leaves surface gpu_slot == -1 */
         setenv("BC250_FORCE_TIER", "3", 1);
         VAContextID t3_ctx = VA_INVALID_ID;

@@ -4536,3 +4536,39 @@ Detailed architectural audit of [`approach1-compute-encoder/src/`](file:///D:/Ka
 ### 44.4 Warning Cleanups, Tests, Docs & v0.5.7 Synchronization
 * Resolved compiler truncation and unused-variable warnings in `telemetry.c`, `tools/bc250_stats.c`, and `encoder_h265.c`, converted log counters to C11 atomics, and applied explicit `open(..., 0600/0644) + fdopen()` file creation modes.
 * Added `SyncSurfaceTimeoutTest`, SPS VUI tests in [`tests/test_bitstream.c`](../approach1-compute-encoder/tests/test_bitstream.c), packed-SPS/crop-clamp/Tier-3 VA-API tests in [`tests/test_va_api.c`](../approach1-compute-encoder/tests/test_va_api.c), updated [`README.md`](../README.md) and [`docs/testing-guide.md`](../docs/testing-guide.md), and synchronized packaging manifests and tools to `v0.5.7`.
+
+## 45. Coded-buffer backing stores are sized for the frame the encoder can actually produce
+
+### 45.1 Root cause
+
+`VAEncCodedBufferType` buffers were allocated at exactly the byte count the
+application requested. That is correct for ordinary parameter buffers, but it
+is not a safe upper bound for compressed frames: applications commonly size
+coded buffers from the bitrate they expect, while a low-QP or high-entropy
+frame can legitimately be several times larger. The driver already knew this
+inside the H.264 encoder — §18.3 enlarged the encoder scratch buffer to
+`width*height*4 + 65536` after 1440p noise overflowed the old sizing — but the
+VA-API coded buffer handed to `h264_encoder_encode_frame_ext()` remained the
+client's smaller allocation. The result was the same failure shape one layer
+higher: `vaEndPicture()` succeeded and the client read an empty coded buffer.
+
+### 45.2 Fix
+
+`bc250_CreateBuffer()` now treats the application's coded-buffer size as a
+minimum, not as the worst-case capacity. When the buffer belongs to a valid
+encode context, the backing store is sized at least
+`context_width * context_height * 4 + 65536`, the same bound the encoder uses
+internally. This is backing-store capacity only; it is not a rate-control or
+max-frame-size contract. Mesa's VA frontend made the same class of change for
+conservative applications (minimum internal coded-buffer resource sizing), so
+this is established VA-driver practice rather than a new client-visible ABI.
+
+### 45.3 Validation
+
+`VaApiDriverTest` now creates a 320x180 encode context, requests a deliberately
+tiny 512-byte coded buffer, submits a high-entropy NV12 frame with
+`BC250_FORCE_QP=12`, and asserts both that the driver expanded the backing
+store and that the resulting `VACodedBufferSegment.size` is larger than the
+caller request instead of zero. The test passes on BC-250 hardware, and the
+existing packed-SPS/cropped-edge/Tier-3 encode checks in the same suite remain
+green.
