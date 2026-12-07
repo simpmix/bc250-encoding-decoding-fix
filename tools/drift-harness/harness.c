@@ -9,11 +9,25 @@
  * like. $PROF selects the profile passed to h264_encoder_create (7 = High,
  * CABAC). Set BC250_DUMP_RECON_FRAMES=1 BC250_DUMP_DIR=... to dump the
  * encoder's reconstruction for drift checking (see run.sh / compare.py). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "encoder_h264.h"
 #include "gpu_compute.h"
+
+/* Create output file with explicit mode 0644 (CodeQL world-writable-file-creation). */
+static FILE *fopen_wb(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) close(fd);
+    return f;
+}
 
 int main(int argc, char **argv) {
     if (argc < 6) {
@@ -26,7 +40,7 @@ int main(int argc, char **argv) {
     unsigned gop = argc > 8 ? (unsigned)atoi(argv[8]) : 32767u;
     int vis = argc > 9 ? atoi(argv[9]) : h;
     const char *pad = getenv("PAD");
-    FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[5], "wb");
+    FILE *in = fopen(argv[1], "rb"), *out = fopen_wb(argv[5]);
     if (!in || !out) { perror("open"); return 1; }
 
     static gpu_context_t g;

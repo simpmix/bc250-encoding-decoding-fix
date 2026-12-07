@@ -10,12 +10,14 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #if defined(__linux__)
 extern char *program_invocation_short_name;
 #endif
@@ -2416,10 +2418,14 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
         }
 
         /* Visible area from the SPS cropping window (left/top crops are not
-         * MB padding and are left alone) - see pad_replicate_edges(). */
-        if (encoder->sps.frame_cropping && encoder->sps.crop_left == 0 && encoder->sps.crop_top == 0) {
-            gpu_ctx->pad_visible_width  = encoder->width  - 2u * encoder->sps.crop_right;
-            gpu_ctx->pad_visible_height = encoder->height - 2u * encoder->sps.crop_bottom;
+         * MB padding and are left alone) - see pad_replicate_edges().
+         * SPS crop offsets are relative to the MB-aligned coded dimensions. */
+        uint32_t coded_w = encoder->width_in_mbs * 16u;
+        uint32_t coded_h = encoder->height_in_mbs * 16u;
+        if (encoder->sps.frame_cropping && encoder->sps.crop_left == 0 && encoder->sps.crop_top == 0 &&
+            encoder->sps.crop_right < coded_w / 2u && encoder->sps.crop_bottom < coded_h / 2u) {
+            gpu_ctx->pad_visible_width  = coded_w - 2u * encoder->sps.crop_right;
+            gpu_ctx->pad_visible_height = coded_h - 2u * encoder->sps.crop_bottom;
         } else {
             gpu_ctx->pad_visible_width = gpu_ctx->pad_visible_height = 0;
         }
@@ -3655,9 +3661,17 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
      * live sessions: decode it and compare with BC250_DUMP_RECON_FRAMES). */
     {
         const char *bsf = getenv("BC250_DUMP_BITSTREAM");
-        if (bsf && total_written > 0) {
-            FILE *df = fopen(bsf, "ab");
-            if (df) { fwrite(output_buf, 1, total_written, df); fclose(df); }
+        if (bsf && *bsf && total_written > 0) {
+            int dfd = open(bsf, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (dfd >= 0) {
+                FILE *df = fdopen(dfd, "ab");
+                if (df) {
+                    fwrite(output_buf, 1, total_written, df);
+                    fclose(df);
+                } else {
+                    close(dfd);
+                }
+            }
         }
     }
     return (int)total_written;

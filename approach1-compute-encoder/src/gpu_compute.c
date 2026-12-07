@@ -235,6 +235,7 @@ static int allocate_encoding_buffers(gpu_context_t *ctx, uint32_t width, uint32_
         vkDestroyBuffer(ctx->device, ctx->deblock_progress_buffer, NULL);
         vkFreeMemory(ctx->device, ctx->deblock_progress_memory, NULL);
         ctx->deblock_progress_buffer = VK_NULL_HANDLE;
+        ctx->deblock_progress_memory = VK_NULL_HANDLE;
     }
     if (ctx->mv_buffer) {
         vkDestroyBuffer(ctx->device, ctx->mv_buffer, NULL);
@@ -1321,8 +1322,10 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
         gpu_compute_report_cu_topology(ctx);
     }
 
-    /* BC250_NO_EXPORT=1: bez eksportu DMA-BUF (testy offline na lavapipe). */
-    if (have_memory_fd && have_dma_buf && !getenv("BC250_NO_EXPORT")) {
+    /* BC250_NO_EXPORT=1: disable DMA-BUF export (for offline tests on lavapipe). */
+    const char *no_export = getenv("BC250_NO_EXPORT");
+    if (have_memory_fd && have_dma_buf &&
+        !(no_export && (strcmp(no_export, "1") == 0 || strcmp(no_export, "true") == 0))) {
         ctx->get_memory_fd_khr = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(ctx->device, "vkGetMemoryFdKHR");
     }
 
@@ -3075,7 +3078,13 @@ int gpu_compute_begin_picture(gpu_context_t *ctx, gpu_image_t render_target) {
  * what software encoders do (x264 pads by replicating the edge). */
 static void pad_replicate_edges(VkCommandBuffer cmd, const gpu_image_t *img,
                                 int width, int height, int vis_w, int vis_h) {
-    if (!img->y_plane || !img->uv_plane || getenv("BC250_NO_PAD")) return;
+    const char *no_pad = getenv("BC250_NO_PAD");
+    if (!img->y_plane || !img->uv_plane ||
+        (no_pad && (strcmp(no_pad, "1") == 0 || strcmp(no_pad, "true") == 0))) return;
+    if (width <= 0 || height <= 0) return;
+    if (img->width < (uint32_t)width)   width  = (int)img->width;
+    if (img->height < (uint32_t)height) height = (int)img->height;
+    if (width <= 0 || height <= 0) return;
     if (vis_w <= 0 || vis_w > width) vis_w = width;
     if (vis_h <= 0 || vis_h > height) vis_h = height;
     if (vis_w == width && vis_h == height) return;
@@ -3095,6 +3104,7 @@ static void pad_replicate_edges(VkCommandBuffer cmd, const gpu_image_t *img,
         VkImage im = plane ? img->uv_plane : img->y_plane;
         int s = plane ? 2 : 1;               /* NV12 chroma is half size */
         int w = width / s, h = height / s, vw = vis_w / s, vh = vis_h / s;
+        if (vw <= 0 || vh <= 0 || w <= 0 || h <= 0) continue;
         uint32_t n = 0;
         /* Right columns first (visible rows only), then bottom rows (full
          * width) so the bottom-right corner gets the replicated column too.
@@ -3470,7 +3480,8 @@ int gpu_compute_dispatch_encode_ext(gpu_context_t *ctx, gpu_image_t render_targe
     const char *fm = getenv("BC250_FAST_MODE");
     int fast_mode = (fm && (strcmp(fm, "1") == 0 || strcmp(fm, "true") == 0)) ? 1 : 0;
 
-    if (!fast_mode && ctx->deblock_pipeline) {
+    if (!fast_mode && ctx->deblock_pipeline &&
+        ctx->recon_image.y_view && ctx->recon_image.uv_view) {
         /* Two whole-frame dispatches - all vertical edges, THEN (after a
          * real vkCmdPipelineBarrier via insert_compute_barrier(), not just
          * an intra-workgroup barrier()) all horizontal edges - matching
@@ -3844,7 +3855,8 @@ int gpu_compute_end_picture(gpu_context_t *ctx) {
      * means this semaphore reverts to its prior (unsignaled, no payload)
      * state once this wait consumes it, so has_pending_wait_semaphore
      * exactly tracks whether a payload is currently imported. */
-    VkPipelineStageFlags wait_stage_mask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkPipelineStageFlags wait_stage_mask =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     if (ctx->has_pending_wait_semaphore) {
         submit_info.waitSemaphoreCount = 1;
         submit_info.pWaitSemaphores = &ctx->image_ready_semaphore;
