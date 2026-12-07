@@ -281,6 +281,7 @@ typedef struct {
 void bc250_dec_reset(bc250_context *c);
 void bc250_dec_free(bc250_context *c);
 VAStatus bc250_dec_render(bc250_context *c, bc250_buffer *b);
+VAStatus bc250_dec_compact_slices(bc250_context *c);
 /* ⚠️ Call with the driver lock DROPPED and the target surface pinned: this
  * is where the picture is actually decoded, and it is all CPU. */
 VAStatus bc250_dec_decode(bc250_context *c, gpu_image_t out, gpu_memory_t mem);
@@ -288,6 +289,7 @@ VAStatus bc250_dec_decode(bc250_context *c, gpu_image_t out, gpu_memory_t mem);
 void bc250_hevc_dec_reset(bc250_context *c);
 void bc250_hevc_dec_free(bc250_context *c);
 VAStatus bc250_hevc_dec_render(bc250_context *c, bc250_buffer *b);
+VAStatus bc250_hevc_dec_compact_slices(bc250_context *c);
 /* vaEndPicture for H.265, in two halves. check() refuses what can be
  * refused while the application is still waiting for an answer, with the
  * driver lock held. submit() - lock DROPPED, target surface pinned and
