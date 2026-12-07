@@ -351,7 +351,17 @@ size_t bs_write_sps(uint8_t *buf, size_t buf_size, const h264_sps_t *sps) {
         bs_write_u(&bs, 16, sps->sar_width);
         bs_write_u(&bs, 16, sps->sar_height);
         bs_write1(&bs, 0); // overscan_info_present_flag
-        bs_write1(&bs, 0); // video_signal_type_present_flag
+        bs_write1(&bs, sps->video_signal_type_present ? 1 : 0);
+        if (sps->video_signal_type_present) {
+            bs_write_u(&bs, 3, sps->video_format);
+            bs_write1(&bs, sps->video_full_range ? 1 : 0);
+            bs_write1(&bs, sps->colour_description_present ? 1 : 0);
+            if (sps->colour_description_present) {
+                bs_write_u(&bs, 8, sps->colour_primaries);
+                bs_write_u(&bs, 8, sps->transfer_characteristics);
+                bs_write_u(&bs, 8, sps->matrix_coefficients);
+            }
+        }
         bs_write1(&bs, 0); // chroma_loc_info_present_flag
         bs_write1(&bs, sps->timing_info_present ? 1 : 0);
         if (sps->timing_info_present) {
@@ -461,4 +471,95 @@ void h264_pps_default(h264_pps_t *pps, uint8_t sps_id, bool cabac, int32_t qp) {
     pps->deblocking_filter_control = true;
     pps->constrained_intra_pred = false;
     pps->transform_8x8_mode = false;
+}
+
+/* ---- VUI video_signal_type from a foreign SPS (see bitstream.h) ---- */
+typedef struct { const uint8_t *b; size_t n, pos; int err; } sps_rd_t;
+static uint32_t rd_u(sps_rd_t *r, int k) {
+    uint32_t v = 0;
+    while (k-- > 0) {
+        if (r->pos >= r->n * 8) { r->err = 1; return 0; }
+        v = (v << 1) | ((r->b[r->pos >> 3] >> (7 - (r->pos & 7))) & 1u);
+        r->pos++;
+    }
+    return v;
+}
+static uint32_t rd_ue(sps_rd_t *r) {
+    int z = 0;
+    while (!r->err && rd_u(r, 1) == 0) { if (++z > 31) { r->err = 1; return 0; } }
+    return z ? ((1u << z) - 1u + rd_u(r, z)) : 0u;
+}
+static void rd_scaling_list(sps_rd_t *r, int size) {
+    int last = 8, next = 8;
+    for (int j = 0; j < size && !r->err; j++) {
+        if (next != 0) {
+            uint32_t u = rd_ue(r);
+            int d = (u & 1) ? (int)((u + 1) / 2) : -(int)(u / 2);
+            next = (last + d + 256) % 256;
+        }
+        last = next ? next : last;
+    }
+}
+
+int h264_parse_sps_video_signal(const uint8_t *data, size_t size, h264_sps_t *sps) {
+    if (!data || !sps) return 0;
+    /* find an SPS NAL (type 7) after a start code */
+    size_t i = 0, start = 0; int found = 0;
+    for (; i + 3 < size; i++) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && (data[i + 3] & 0x1f) == 7) {
+            start = i + 4; found = 1; break;
+        }
+    }
+    if (!found) return 0;
+    /* RBSP: drop emulation prevention bytes, stop at the next start code */
+    uint8_t rbsp[256]; size_t n = 0; int zeros = 0;
+    for (i = start; i < size && n < sizeof(rbsp); i++) {
+        if (zeros >= 2 && data[i] == 3) { zeros = 0; continue; }
+        if (zeros >= 2 && data[i] <= 1) break;
+        zeros = data[i] == 0 ? zeros + 1 : 0;
+        rbsp[n++] = data[i];
+    }
+    sps_rd_t r = { rbsp, n, 0, 0 };
+    uint32_t profile = rd_u(&r, 8); rd_u(&r, 8); rd_u(&r, 8); rd_ue(&r);
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 ||
+        profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 138 ||
+        profile == 139 || profile == 134 || profile == 135) {
+        uint32_t cf = rd_ue(&r);
+        if (cf == 3) rd_u(&r, 1);
+        rd_ue(&r); rd_ue(&r); rd_u(&r, 1);
+        if (rd_u(&r, 1)) {                       /* seq_scaling_matrix_present */
+            for (int k = 0; k < (cf != 3 ? 8 : 12) && !r.err; k++)
+                if (rd_u(&r, 1)) rd_scaling_list(&r, k < 6 ? 16 : 64);
+        }
+    }
+    rd_ue(&r);                                   /* log2_max_frame_num_minus4 */
+    uint32_t poc = rd_ue(&r);
+    if (poc == 0) rd_ue(&r);
+    else if (poc == 1) {
+        rd_u(&r, 1); rd_ue(&r); rd_ue(&r);
+        uint32_t cyc = rd_ue(&r);
+        for (uint32_t k = 0; k < cyc && k < 256 && !r.err; k++) rd_ue(&r);
+    }
+    rd_ue(&r); rd_u(&r, 1); rd_ue(&r); rd_ue(&r);
+    if (!rd_u(&r, 1)) rd_u(&r, 1);               /* frame_mbs_only / mb_adaptive */
+    rd_u(&r, 1);                                 /* direct_8x8_inference */
+    if (rd_u(&r, 1)) { rd_ue(&r); rd_ue(&r); rd_ue(&r); rd_ue(&r); }
+    if (!rd_u(&r, 1) || r.err) return 0;         /* vui_parameters_present */
+    if (rd_u(&r, 1)) { if (rd_u(&r, 8) == 255) { rd_u(&r, 16); rd_u(&r, 16); } }
+    if (rd_u(&r, 1)) rd_u(&r, 1);                /* overscan */
+    if (!rd_u(&r, 1) || r.err) return 0;         /* video_signal_type_present */
+    uint8_t fmt = (uint8_t)rd_u(&r, 3);
+    bool full = rd_u(&r, 1) != 0;
+    bool cdp = rd_u(&r, 1) != 0;
+    uint8_t pr = 2, tr = 2, mx = 2;
+    if (cdp) { pr = (uint8_t)rd_u(&r, 8); tr = (uint8_t)rd_u(&r, 8); mx = (uint8_t)rd_u(&r, 8); }
+    if (r.err) return 0;
+    sps->video_signal_type_present = true;
+    sps->video_format = fmt;
+    sps->video_full_range = full;
+    sps->colour_description_present = cdp;
+    sps->colour_primaries = pr;
+    sps->transfer_characteristics = tr;
+    sps->matrix_coefficients = mx;
+    return 1;
 }

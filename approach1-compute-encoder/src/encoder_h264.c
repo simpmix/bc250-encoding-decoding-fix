@@ -2102,6 +2102,26 @@ void h264_encoder_set_cropping(h264_encoder_t *encoder, int enable,
     encoder->sps.crop_bottom = enable ? bottom : 0;
 }
 
+void h264_encoder_set_video_signal_from_sps(h264_encoder_t *encoder, const uint8_t *data, size_t size) {
+    if (!encoder) return;
+    h264_sps_t t = encoder->sps;
+    if (h264_parse_sps_video_signal(data, size, &t)) {
+        if (!encoder->sps.video_signal_type_present ||
+            encoder->sps.video_full_range != t.video_full_range ||
+            encoder->sps.matrix_coefficients != t.matrix_coefficients)
+            fprintf(stderr, "[bc250-h264] VUI from client SPS: range=%s primaries=%u transfer=%u matrix=%u\n",
+                    t.video_full_range ? "full" : "limited", t.colour_primaries,
+                    t.transfer_characteristics, t.matrix_coefficients);
+        encoder->sps.video_signal_type_present = true;
+        encoder->sps.video_format = t.video_format;
+        encoder->sps.video_full_range = t.video_full_range;
+        encoder->sps.colour_description_present = t.colour_description_present;
+        encoder->sps.colour_primaries = t.colour_primaries;
+        encoder->sps.transfer_characteristics = t.transfer_characteristics;
+        encoder->sps.matrix_coefficients = t.matrix_coefficients;
+    }
+}
+
 void h264_encoder_set_num_slices(h264_encoder_t *encoder, int num_slices) {
     if (encoder && num_slices >= 1 && num_slices <= 16) {
         encoder->num_slices = num_slices;
@@ -2213,6 +2233,8 @@ void h264_encoder_set_quality_level(h264_encoder_t *encoder, uint32_t quality_le
     if (encoder) {
         if (quality_level < 1) quality_level = 1;
         if (quality_level > 7) quality_level = 7;
+        if (encoder->quality_level != quality_level)
+            fprintf(stderr, "[bc250-h264] quality_level %u -> %u\n", encoder->quality_level, quality_level);
         encoder->quality_level = quality_level;
         rc_set_quality_level(&encoder->rc, quality_level);
     }
@@ -2393,6 +2415,14 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
             gpu_compute_unmap_surface(gpu_ctx, input_memory, unmap_in);
         }
 
+        /* Visible area from the SPS cropping window (left/top crops are not
+         * MB padding and are left alone) - see pad_replicate_edges(). */
+        if (encoder->sps.frame_cropping && encoder->sps.crop_left == 0 && encoder->sps.crop_top == 0) {
+            gpu_ctx->pad_visible_width  = encoder->width  - 2u * encoder->sps.crop_right;
+            gpu_ctx->pad_visible_height = encoder->height - 2u * encoder->sps.crop_bottom;
+        } else {
+            gpu_ctx->pad_visible_width = gpu_ctx->pad_visible_height = 0;
+        }
         gpu_compute_dispatch_encode_ext(gpu_ctx, input_surface, encoder->width, encoder->height,
                                         qp, is_idr ? 1 : 0, num_slices, me_mode, cpu_mvs);
         if (gpu_compute_end_picture(gpu_ctx) == 0) {
@@ -2662,7 +2692,22 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
          * case where the wait itself fails even though the submit
          * succeeded. Folded into the same condition so either failure takes
          * the same safe fallback. */
-        if (gpu_compute_sync_slot(gpu_ctx, pending->gpu_slot) == 0) {
+        /* BC250_DEBUG_FAKE_TIMEOUT=N[,M...]: treat frame N's GPU wait as
+         * timed out (the work still completes in the background, as after a
+         * real timeout) - for testing the resync path deterministically. */
+        bool fake_timeout = false;
+        {
+            const char *ft = getenv("BC250_DEBUG_FAKE_TIMEOUT");
+            if (ft) {
+                for (const char *q = ft; *q; ) {
+                    char *end; long v = strtol(q, &end, 10);
+                    if (end == q) break;
+                    if (v == (long)encoder->frame_count) fake_timeout = true;
+                    q = (*end == ',') ? end + 1 : end;
+                }
+            }
+        }
+        if (!fake_timeout && gpu_compute_sync_slot(gpu_ctx, pending->gpu_slot) == 0) {
             double last_gpu_lat = gpu_compute_get_last_latency_ms(gpu_ctx);
             if (!is_idr) {
                 dynamic_governor_update(&encoder->governor, last_gpu_lat);
@@ -3006,6 +3051,23 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
                  * as a skip, not under the tier it was meant to run in. */
                 dynamic_governor_update_skipped(&encoder->governor, timeout_ms);
             }
+            /* This frame goes out without its GPU results (P_Skip), but the
+             * GPU work it submitted is still running and will still write
+             * the reconstruction - the encoder's reference then no longer
+             * matches the decoder's, and nothing ever resyncs them (Sunshine
+             * sends IDRs only on request). Same after a GPU ring reset,
+             * which can leave the reference corrupted. Force the next frame
+             * to be an IDR so the client resynchronises within a frame.
+             * drift-harness on lavapipe with forced fence timeouts: without
+             * this the whole stream stayed desynchronised (~11 dB vs source);
+             * with it, each timeout costs one skipped frame. */
+            encoder->force_idr = true;
+            {
+                static unsigned resync_logs = 0;
+                if (resync_logs++ < 20)
+                    fprintf(stderr, "[bc250-h264] GPU sync failed on frame %u - forcing IDR to resync the reference\n",
+                            encoder->frame_count);
+            }
         }
     } else {
         /* Emergency Failover or submit failure: no GPU work was submitted for this frame.
@@ -3255,11 +3317,15 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
                 /* See mb_has_any_chroma_nonzero()'s doc comment: a P_Skip MB
                  * must have zero residual for chroma too, not just luma. */
                 bool zero_chroma_residual = (quant_levels && dc_coeff) ? (mb_has_any_chroma_nonzero(quant_levels, dc_coeff, nz_masks, mb) == 0) : true;
-                if (encoder->quality_level >= 5 && zero_luma_residual && !zero_chroma_residual && dc_coeff) {
-                    if (abs(dc_coeff[mb * 2 + 0]) <= 1 && abs(dc_coeff[mb * 2 + 1]) <= 1) {
-                        zero_chroma_residual = true;
-                    }
-                }
+                /* No "small chroma DC is as good as zero" shortcut here (there
+                 * used to be one at quality_level >= 5): the GPU reconstruction
+                 * has already added that chroma residual, so coding the MB as
+                 * P_Skip makes the decoder's picture differ from the encoder's
+                 * reference. The difference compounds frame to frame and resets
+                 * whenever the MB is coded again - visible as colours slowly
+                 * drifting and snapping back ("breathing") on near-static
+                 * content. drift-harness: QL=7 -> chroma mismatch from frame 2,
+                 * thousands of samples by frame 7; without it, bit-exact. */
                 bool mv_matches_predictor = true;
                 if (mvs) {
                     int pred_x, pred_y;
@@ -3366,11 +3432,15 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
                      * MB must have zero residual for chroma too, not just
                      * luma. */
                     bool zero_chroma_residual = (quant_levels && dc_coeff) ? (mb_has_any_chroma_nonzero(quant_levels, dc_coeff, nz_masks, mb) == 0) : true;
-                    if (encoder->quality_level >= 5 && zero_luma_residual && !zero_chroma_residual && dc_coeff) {
-                        if (abs(dc_coeff[mb * 2 + 0]) <= 1 && abs(dc_coeff[mb * 2 + 1]) <= 1) {
-                            zero_chroma_residual = true;
-                        }
-                    }
+                    /* No "small chroma DC is as good as zero" shortcut here (there
+                     * used to be one at quality_level >= 5): the GPU reconstruction
+                     * has already added that chroma residual, so coding the MB as
+                     * P_Skip makes the decoder's picture differ from the encoder's
+                     * reference. The difference compounds frame to frame and resets
+                     * whenever the MB is coded again - visible as colours slowly
+                     * drifting and snapping back ("breathing") on near-static
+                     * content. drift-harness: QL=7 -> chroma mismatch from frame 2,
+                     * thousands of samples by frame 7; without it, bit-exact. */
                     bool mv_matches_predictor = true;
                     if (mvs) {
                         int pred_x, pred_y;
@@ -3581,6 +3651,15 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
                 qp, encoder->rc.measured_fps, encoder->rc.target_bits_per_frame);
     }
 
+    /* BC250_DUMP_BITSTREAM=<file>: append every coded frame (diagnosis of
+     * live sessions: decode it and compare with BC250_DUMP_RECON_FRAMES). */
+    {
+        const char *bsf = getenv("BC250_DUMP_BITSTREAM");
+        if (bsf && total_written > 0) {
+            FILE *df = fopen(bsf, "ab");
+            if (df) { fwrite(output_buf, 1, total_written, df); fclose(df); }
+        }
+    }
     return (int)total_written;
 }
 
