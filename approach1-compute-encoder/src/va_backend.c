@@ -1500,9 +1500,17 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                 }
                 break;
             case VAEncPackedHeaderParameterBufferType:
+                /* The driver emits its own headers, but the client's packed
+                 * sequence header is the only place VA-API carries the colour
+                 * signalling (range/primaries/transfer/matrix): remember its
+                 * type so the data buffer that follows can be mined for it. */
+                if (b->size >= sizeof(VAEncPackedHeaderParameterBuffer))
+                    c->last_packed_header_type = ((VAEncPackedHeaderParameterBuffer *)b->data)->type;
+                break;
             case VAEncPackedHeaderDataBufferType:
-                /* Explicitly ignored: see bc250_GetConfigAttributes comment on
-                 * VA_ENC_PACKED_HEADER_NONE. We emit our own headers. */
+                if (c->h264_enc && c->last_packed_header_type == VAEncPackedHeaderSequence && b->data && b->size > 0)
+                    h264_encoder_set_video_signal_from_sps(c->h264_enc, (const uint8_t *)b->data, b->size);
+                c->last_packed_header_type = 0;
                 break;
 
             default:

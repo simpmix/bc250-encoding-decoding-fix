@@ -1,165 +1,95 @@
-/* bc250-encoding-decoding-fix v0.4.0 - https://github.com/simpmix/bc250-encoding-decoding-fix */
+/* bc250-encoding-decoding-fix - https://github.com/simpmix/bc250-encoding-decoding-fix */
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 64) in;   /* 16 filter, all 64 load/store */
 
 /*
- * deblock_filter.comp - H.264 in-loop deblocking filter, ITU-T H.264 Rec.
- * (03/2010) Section 8.7 "Deblocking filter process".
+ * deblock_filter.comp - bit-exact H.264 in-loop deblocking filter
+ * (ITU-T H.264 8.7), luma AND chroma, including the bS==4 strong filter,
+ * in the spec's macroblock order.
  *
- * HISTORY / WHAT WAS HERE BEFORE
- * -------------------------------
- * The pre-fix version of this shader computed a boundary strength (bS) of
- * only 1 or 2 from a single frame-level `is_intra` flag - not per ITU-T
- * 8.7.2.1's real derivation (which depends on whether either side of the
- * edge is intra, has nonzero residual coefficients, or has a materially
- * different motion vector) - and applied a single fixed-shape filter
- * (`diff = clamp((q0-p0)*0.25, -0.05, 0.05)`, i.e. a flat +-12.75/255
- * nudge to p0/q0 only) regardless of QP, regardless of whether the edge
- * was even a real edge worth filtering (no ITU-T Table 8-16 alpha/beta
- * gate at all - every qualifying edge got smoothed, including genuine
- * high-contrast picture content), and regardless of the two input buffers
- * (`QPMap`/`MVs`) it declared but never once read in its body. That
- * confirms the "crude, fixed-strength" characterization exactly: it was a
- * placeholder, not a partial implementation of the real algorithm.
+ * WHY THIS REWRITE
+ * ----------------
+ * The encoder's reconstruction is its reference for the next frame, so it
+ * must equal what a real decoder reconstructs bit for bit, or every P-frame
+ * builds on a slightly different picture than the client has and the
+ * difference compounds until the next IDR (and Sunshine sends IDRs only on
+ * request). The previous version was measurably not bit-exact
+ * (tools/drift-harness: recon != ffmpeg from the first P-frame, ~10% of
+ * chroma and ~4% of luma samples differing after 30 frames), for three
+ * reasons, all fixed here:
  *
- * WHAT THIS VERSION DOES
- * -----------------------
- * Real ITU-T boundary-strength derivation (8.7.2.1), the real Table 8-16
- * alpha/beta gate (8.7.2.2) and the real tc0-clipped filtering equations
- * (8.7.2.3/8.7.2.4), specialized to what this encoder can actually produce
- * (see encoder_h264.c): every frame is either ALL-I16x16 (IDR) or
- * ALL-P_L0_16x16/P_Skip (non-IDR) - never mixed intra/inter macroblocks in
- * one frame, never B-slices, never more than one reference picture, never
- * sub-16x16 motion partitions, and mb_qp_delta is always coded as 0 (QP is
- * frame-uniform). That collapses the general 5-way spec test to:
+ *  1. Chroma was never deblocked (luma-only r8 binding), while the stream
+ *     signals disable_deblocking_filter_idc=0, so decoders deblock chroma.
+ *  2. bS==4 reused the normal filter instead of the strong filter (8.7.2.4).
+ *  3. Order: all vertical edges of the picture, then all horizontal edges.
+ *     The spec filters macroblock by macroblock in raster order (each MB:
+ *     its vertical edges left to right, then its horizontal edges top to
+ *     bottom), and a MB's left/top edge filtering reads samples of its left
+ *     and top neighbours that those neighbours' own horizontal/vertical
+ *     passes have already modified. The two orders give different results.
  *
- *   - is_intra frame + macroblock-boundary edge -> bS=4
- *   - is_intra frame + internal (4-sample) edge -> bS=3
- *   - inter frame, either adjacent 4x4 block has a nonzero coefficient
- *     (checked against the real post-quantization coefficient buffer,
- *     binding 1 below) -> bS=2
- *   - inter frame, |motion vector difference| >= 4 quarter-pel samples
- *     (checked against the real per-macroblock motion vectors, binding 2
- *     below) -> bS=1 (the reference-picture-index test from the spec is
- *     skipped: this encoder always has exactly one reference picture, so
- *     it can never differ)
- *   - otherwise -> bS=0 (do not filter at all - this alone is new: the old
- *     code filtered every qualifying inter edge unconditionally)
+ * ORDER ON A GPU: ROWS WITH A TWO-MACROBLOCK LAG
+ * --------------------------------------------
+ * MB(x,y) depends on MB(x-1,y), MB(x,y-1) and MB(x+1,y-1) being finished
+ * (the last one because its left-edge filtering modifies columns 13..15 of
+ * MB(x,y-1), whose rows 13..15 MB(x,y)'s top edge then reads and modifies).
+ * One dispatch, one workgroup per MB row: row y walks x = 0..W-1 and, before
+ * MB(x,y), waits until progress[y-1] >= min(x+2, W) (the row above has
+ * finished MB(x+1,y-1)); after MB(x,y) it publishes progress[y] = x+1.
+ * Two MBs processed at the same moment are then always >= 2 columns apart
+ * per row of distance, so they never touch the same sample (an edge reads
+ * at most 4 and writes at most 3 samples on each side). Row y only ever
+ * waits on row y-1, a lower workgroup ID, so it relies only on lower IDs
+ * having been scheduled first - the same forward-progress assumption as
+ * decoupled look-back scans. (A dispatch per diagonal wave t = x + 2y was
+ * also bit-exact but needed ~254 dispatch+barrier pairs at 1080p, ~15 ms.)
+ * Inside a MB: 64 invocations load/store the working copy; 0..15 filter luma
+ * (one per sample row/column), 16..31 chroma at the same time; barrier()
+ * between dependent edge steps.
  *
- * Since QP is frame-uniform (mb_qp_delta==0 always), the spec's
- * qpAv=(QPp+QPq+1)>>1 macroblock-boundary averaging is exactly pcs.qp,
- * not an approximation - QPp and QPq are always the same value here.
- *
- * DELIBERATE SIMPLIFICATION: no separate 3-tap strong intra filter for
- * bS==4
- * ---------------------------------------------------------------------
- * The spec's bS==4 case (8.7.2.4) uses a qualitatively different "strong"
- * filter that can write up to 3 samples deep on each side of the edge
- * (p2'/q2'), used only at real macroblock-boundary edges of intra-coded
- * macroblocks. This shader intentionally does NOT implement that branch,
- * and instead reuses the normal bS==3 filtering equations/tc0 row for
- * bS==4. This is a real, bounded functional gap (not a silent one - see
- * the perf/quality writeup in this commit's message), and it is forced by
- * this driver's dispatch architecture, not an oversight:
- *
- * gpu_compute.c dispatches one Vulkan workgroup per macroblock, and
- * workgroups have NO synchronization with each other mid-pass (barrier()
- * only orders invocations within the SAME workgroup). A macroblock's own
- * internal-edge filtering legitimately writes up to 1 sample beyond p0/q0
- * (i.e. p1'/q1' - see filter_edge() below), which for its rightmost
- * internal vertical edge (local column 12) means writing local column 13
- * as q1'. A macroblock boundary edge's STRONG intra filter would write
- * p2' three samples deep into the *neighboring* macroblock's territory -
- * for a left-boundary edge, that is the neighbor's local column 13 too.
- * Two different, unsynchronized workgroups writing the same physical pixel
- * in the same dispatch (one doing its own q1', the other doing the other
- * macroblock's p2') is a genuine, undefined-order data race.
- *
- * This shader's filter_edge() only ever touches p1'/q1' at most (1 sample
- * beyond the edge on each side) for every bS value, which is provably
- * conflict-free: the deepest any two concurrently-scheduled workgroups
- * write into a shared macroblock is local columns 13 (an internal edge's
- * q1') and 14 (a boundary edge's p1') - always disjoint. The cost is
- * losing the spec's extra "flat region" 3-tap smoothing that only applies
- * at real intra macroblock boundaries - a real, minor quality gap relative
- * to full ITU-T conformance, not a correctness bug in what IS implemented.
- * (A fully spec-conformant bS==4 filter is possible here, but needs a
- * genuinely different dispatch shape - e.g. macroblocks partitioned so no
- * two adjacent ones run in the same pass - which is out of scope for this
- * pass; see this commit's message.)
- *
- * DELIBERATE TWO-DISPATCH SPLIT: vertical edges, then horizontal edges
- * ----------------------------------------------------------------------
- * ITU-T 8.7 requires filtering ALL vertical edges of the picture before
- * ANY horizontal edge, because the horizontal pass must see the vertical
- * pass's results. A single dispatch cannot guarantee that ordering across
- * different macroblocks' workgroups (again, no cross-workgroup sync mid-
- * dispatch) - a thread filtering a horizontal edge might read a neighbor
- * row's pixel before or after that neighbor's own vertical-edge pass wrote
- * it, non-deterministically. gpu_compute.c now dispatches this shader
- * TWICE per frame - pcs.pass==0 (vertical) then, after a real
- * vkCmdPipelineBarrier (insert_compute_barrier(), SHADER_WRITE ->
- * SHADER_READ, which orders ALL workgroups of the first dispatch before
- * ANY workgroup of the second, unlike barrier()) - pcs.pass==1
- * (horizontal). This exactly matches the spec's required ordering and
- * fixes a real (if lower-impact, since the old filter only ever nudged
- * p0/q0 by <=0.05) pre-existing same-issue race in the original single-
- * dispatch version of this shader.
- *
- * REFERENCE / LICENSE NOTE
- * -------------------------
- * The boundary-strength derivation and the alpha/beta/tc0 tables and
- * filtering equations below were cross-checked against x264's
- * common/deblock.c (deblock_strength_c, deblock_edge_luma_c,
- * i_alpha_table/i_beta_table/i_tc0_table) to verify this is a faithful,
- * bug-free translation of the ITU-T algorithm - x264's C implementation is
- * a widely-conformance-tested reference, not a shortcut around reading the
- * spec. x264 is GPL-2.0-or-later (see its common/deblock.c file header:
- * "either version 2 of the License, or (at your option) any later
- * version"), which is compatible with this project's GPL-3.0-only license
- * (a GPL-2.0-or-later work may be redistributed/adapted under GPL-3.0 per
- * its own upgrade grant - see https://www.gnu.org/licenses/license-list.html
- * "GPL-2.0-or-later is compatible with GPL-3.0"). The alpha/beta/tc0
- * arrays below are DATA (ITU-T Table 8-16/8-17 lookup tables - the spec's
- * own numbers, which have no alternative "expression" other than the
- * numbers themselves), not copied C code; the GLSL control flow/equations
- * are an independent translation of the ITU-T algorithm into this
- * project's GPU-compute architecture (see the two NOTE sections above for
- * exactly where and why this translation diverges from both x264 and the
- * literal spec).
+ * WHAT THIS ENCODER PRODUCES (and therefore what bS can be)
+ * ---------------------------------------------------------
+ * Frames are all-I16x16 (IDR) or all-P_L0_16x16/P_Skip, one reference,
+ * 4x4 transform only (transform_8x8_mode=0), QP frame-uniform
+ * (mb_qp_delta=0, so qPav == QP and chroma qPav == QPc(QP) exactly),
+ * chroma_qp_index_offset=0, FilterOffsetA/B=0. Hence (8.7.2.1):
+ *   intra frame:  MB edge -> 4, internal edge -> 3
+ *   inter frame:  either 4x4 luma block nonzero -> 2,
+ *                 else MB edge with |dmv| >= 4 quarter-pel -> 1, else 0
+ * Chroma edges (x/y = 0 and 4 in chroma samples) take bS of the luma edge
+ * they correspond to (luma edge 0 and 8; chroma sample k -> luma block k/2).
  */
 
-layout(set = 0, binding = 0, r8) uniform image2D frameImage;
+layout(set = 0, binding = 0, r8) uniform coherent image2D frameImage;   /* recon Y  */
 
-/* Binding 1 was declared "QPMap" by the pre-fix version of this shader but
- * was never actually bound to a per-MB QP buffer, and never read: gpu_compute.c
- * wires it to ctx->quant_levels_buffer, the SAME post-quantization
- * coefficient-level buffer reconstruct.comp reads (see that shader's
- * QuantLevels/CoeffBuf bindings) via the identical mb_idx*24+raster
- * indexing convention (24 4x4 blocks/macroblock: 16 luma + 4 Cb + 4 Cr,
- * raster = block_row*4+block_col for the 16 luma blocks). Renamed here to
- * reflect what it actually is; used below for the real ITU-T 8.7.2.1
- * "nonzero coefficient" boundary-strength test. */
-/* int16_t storage - see quantize.comp's OutputLevels comment. */
+/* int16_t storage - see quantize.comp's OutputLevels comment. mb_idx*24 +
+ * raster 4x4 blocks (16 luma + 4 Cb + 4 Cr), 16 levels each - the same
+ * buffer reconstruct.comp reads. */
 layout(std430, set = 0, binding = 1) readonly buffer QuantLevels {
     int16_t levels[];
 };
 
-/* Same MotionVector struct/binding convention as motion_estimation.comp's
- * OutputMV / residual_predict.comp's MVs (std430: ivec2 mv + uint sad,
- * padded to 16 bytes by std430's 8-byte ivec2 alignment) - one entry per
- * macroblock. This encoder only ever emits P_L0_16x16 (single 16x16
- * partition - see encoder_h264.c's encode_mb_p16x16 doc comment): there is
- * no sub-macroblock motion partitioning, so a macroblock's own two halves
- * never have different motion - only different macroblocks can. */
 struct MotionVector {
     ivec2 mv;
     uint sad;
 };
 layout(std430, set = 0, binding = 2) readonly buffer MVs {
     MotionVector mvs[];
+};
+
+layout(set = 0, binding = 3, rg8) uniform coherent image2D uvImage;     /* recon CbCr (NV12) */
+
+/* quantize.comp's / intra_wavefront.comp's per-4x4-block nonzero mask, same
+ * mb*24 + raster indexing as QuantLevels: one load instead of sixteen. */
+layout(std430, set = 0, binding = 5) readonly buffer NzMask {
+    uint nzmask[];
+};
+
+/* progress[y] = number of MBs of row y already filtered (zeroed per frame). */
+layout(std430, set = 0, binding = 4) coherent volatile buffer Progress {
+    uint progress[];
 };
 
 layout(push_constant) uniform PushConstants {
@@ -171,17 +101,11 @@ layout(push_constant) uniform PushConstants {
     uint is_intra;
     uint color_space;
     uint lambda_motion;
-    uint pass;          /* 0 = filter vertical edges, 1 = filter horizontal
-                          * edges (see the two-dispatch NOTE above) - the 9th
-                          * push-constant word, same shared 10-word layout
-                          * gpu_compute.c documents at pc_range's definition
-                          * (word 9 is otherwise num_slices, which this
-                          * shader has no use for). */
+    uint spin_limit;   /* word 8: bounded-wait iterations, see main() */
+    uint unused9;
 } pcs;
 
-/* ITU-T H.264 Table 8-16, indexed by indexA/indexB (== qp here - see the
- * qpAv note above). Cross-checked against x264's i_alpha_table/
- * i_beta_table (see REFERENCE / LICENSE NOTE above). */
+/* ITU-T H.264 Table 8-16 (alpha', beta') and 8-17 (tC0, columns bS=1,2,3). */
 const int ALPHA_TABLE[52] = int[52](
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     4,4,5,6,7,8,9,10,12,13,15,17,20,22,25,28,
@@ -192,9 +116,6 @@ const int BETA_TABLE[52] = int[52](
     2,2,2,3,3,3,3,4,4,4,6,6,7,7,8,8,
     9,9,10,10,11,11,12,12,13,13,14,14,15,15,16,16,17,17,18,18
 );
-
-/* ITU-T Table 8-17 tc0: .x/.y/.z = bS 1/2/3 (bS=0 is never filtered; bS=4
- * reuses .z - see the "no separate 3-tap strong filter" NOTE above). */
 const ivec3 TC0_TABLE[52] = ivec3[52](
     ivec3(0,0,0), ivec3(0,0,0), ivec3(0,0,0), ivec3(0,0,0), ivec3(0,0,0),
     ivec3(0,0,0), ivec3(0,0,0), ivec3(0,0,0), ivec3(0,0,0), ivec3(0,0,0),
@@ -208,138 +129,240 @@ const ivec3 TC0_TABLE[52] = ivec3[52](
     ivec3(6,8,13), ivec3(7,10,14), ivec3(8,11,16), ivec3(9,12,18), ivec3(10,13,20),
     ivec3(11,15,23), ivec3(13,17,25)
 );
+/* Table 8-15: QPc as a function of qPi for qPi >= 30 (below 30, QPc = qPi). */
+const int QPC_TABLE[22] = int[22](29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39);
 
-int clip1(int v) { return clamp(v, 0, 255); }
+int qpc_of(int qpi) { return qpi < 30 ? qpi : QPC_TABLE[qpi - 30]; }
 
-int read_px(ivec2 p) {
-    return int(round(imageLoad(frameImage, p).r * 255.0));
-}
-void write_px(ivec2 p, int v) {
-    imageStore(frameImage, p, vec4(float(clip1(v)) / 255.0, 0.0, 0.0, 0.0));
-}
+/* Working copy of one macroblock plus the neighbour samples its edges touch:
+ * luma 20x20 (4 columns of the left MB, 4 rows of the top MB), chroma 10x10
+ * per component (2 + 8). Loaded once per MB, filtered here, written back
+ * once - global-memory latency is paid twice per MB instead of on every one
+ * of the 12 dependent edge steps (that cost ~15 ms per 1080p frame). Local
+ * (0,0) is global (o - 4) for luma and (oc - 2) for chroma. */
+shared int sY[20][20];
+shared int sU[10][10];
+shared int sV[10][10];
 
-/* True if 4x4 luma block `raster` (0..15, raster = block_row*4+block_col,
- * matching reconstruct.comp's convention) of macroblock `mb_idx` has any
- * nonzero quantized coefficient - ITU-T 8.7.2.1's "nonzero transform
- * coefficient levels" bS=2 test. */
+int clip1v(int v) { return clamp(v, 0, 255); }
+int ld_y(ivec2 p)        { return sY[p.y][p.x]; }
+void st_y(ivec2 p, int v){ sY[p.y][p.x] = clip1v(v); }
+int ld_c(ivec2 p, int c) { return c == 0 ? sU[p.y][p.x] : sV[p.y][p.x]; }
+void st_c(ivec2 p, int c, int v) { if (c == 0) sU[p.y][p.x] = clip1v(v); else sV[p.y][p.x] = clip1v(v); }
+
 bool block_nonzero(uint mb_idx, uint raster) {
-    uint base = (mb_idx * 24u + raster) * 16u;
-    for (int i = 0; i < 16; i++) {
-        if (levels[base + uint(i)] != int16_t(0)) return true;
-    }
-    return false;
+    return nzmask[mb_idx * 24u + raster] != 0u;
 }
 
-/* Real ITU-T 8.7.2.1 boundary-strength derivation - see the top-of-file
- * comment for the full 5-way-to-this-encoder's-actual-cases collapse. For
- * an internal edge, p_mb==q_mb (same macroblock); for a macroblock-boundary
- * edge, p_mb is the neighboring macroblock the caller identified. */
-uint boundary_strength(bool mb_boundary, uint q_mb, uint q_raster, uint p_mb, uint p_raster) {
-    if (pcs.is_intra == 1u) {
-        return mb_boundary ? 4u : 3u;
-    }
-    if (block_nonzero(q_mb, q_raster) || block_nonzero(p_mb, p_raster)) {
-        return 2u;
-    }
-    ivec2 mvq = mvs[q_mb].mv;
-    ivec2 mvp = mvs[p_mb].mv;
-    if (abs(mvq.x - mvp.x) >= 4 || abs(mvq.y - mvp.y) >= 4) {
-        return 1u;
+/* Per-MB inputs of the bS derivation, gathered once per MB in parallel by
+ * load_mb() (reading 16 coefficients per 4x4 block on every edge of every
+ * invocation, on the MB-to-MB dependency chain, was most of the filter's
+ * cost): sNz bit r = 4x4 luma block r (raster) of this MB is nonzero;
+ * sNzL bit k = block 4k+3 of the left MB; sNzT bit k = block 12+k of the top
+ * MB; sMv* = the three MBs' motion vectors. */
+shared uint sNz, sNzL, sNzT;
+shared ivec2 sMv, sMvL, sMvT;
+
+/* bS (8.7.2.1, as specialised in the header comment) for the edge in front
+ * of 4x4 block q_raster of this MB. Vertical edges: e = column, k = block
+ * row; horizontal: e = row, k = block column. */
+uint bs_of(bool vertical, uint e, uint k) {
+    bool mb_edge = (e == 0u);
+    if (pcs.is_intra == 1u) return mb_edge ? 4u : 3u;
+    uint q = vertical ? k * 4u + e : e * 4u + k;
+    bool qnz = ((sNz >> q) & 1u) != 0u;
+    bool pnz;
+    if (!mb_edge) pnz = ((sNz >> (vertical ? q - 1u : q - 4u)) & 1u) != 0u;
+    else          pnz = (((vertical ? sNzL : sNzT) >> k) & 1u) != 0u;
+    if (qnz || pnz) return 2u;
+    if (mb_edge) {
+        ivec2 b = vertical ? sMvL : sMvT;
+        if (abs(sMv.x - b.x) >= 4 || abs(sMv.y - b.y) >= 4) return 1u;
     }
     return 0u;
 }
 
-/* ITU-T 8.7.2.2 alpha/beta gate + 8.7.2.3/8.7.2.4 normal filtering
- * equations (applied for bS 1..4 - see the "no separate 3-tap strong
- * filter" NOTE at the top of the file for why bS==4 does not get the
- * spec's distinct strong-filter branch). Reads p2/p1/p0/q0/q1/q2 (six
- * samples) but writes only p1/p0/q0/q1 (four samples, max 1 deep beyond
- * the edge each side) - see that same NOTE for why this write footprint is
- * required for cross-workgroup safety. */
-void filter_edge(ivec2 p0pos, ivec2 p1pos, ivec2 p2pos, ivec2 q0pos, ivec2 q1pos, ivec2 q2pos, uint bs) {
+/* One luma sample line across an edge: q0 at `q`, p0 at `q - d`. */
+void filter_luma(ivec2 q, ivec2 d, uint bs) {
     if (bs == 0u) return;
-    int idxA = clamp(int(pcs.qp), 0, 51);
-    int alpha = ALPHA_TABLE[idxA];
-    int beta = BETA_TABLE[idxA];
-    if (alpha == 0 || beta == 0) return;
-
-    int p2 = read_px(p2pos), p1 = read_px(p1pos), p0 = read_px(p0pos);
-    int q0 = read_px(q0pos), q1 = read_px(q1pos), q2 = read_px(q2pos);
-
-    /* The gate: only filter samples that look like real blocking (a small
-     * step at the edge, flat-ish on both sides) rather than genuine picture
-     * content - this is the check the pre-fix shader never had, so it
-     * blurred real high-contrast edges unconditionally. */
-    if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta || abs(q1 - q0) >= beta) return;
-
-    ivec3 tc0row = TC0_TABLE[idxA];
-    int tc0 = (bs == 1u) ? tc0row.x : (bs == 2u) ? tc0row.y : tc0row.z;
-
-    bool ap = abs(p2 - p0) < beta;
-    bool aq = abs(q2 - q0) < beta;
-    int tc = tc0 + (ap ? 1 : 0) + (aq ? 1 : 0);
-
-    int delta = clamp(((q0 - p0) * 4 + (p1 - q1) + 4) >> 3, -tc, tc);
-    write_px(p0pos, p0 + delta);
-    write_px(q0pos, q0 - delta);
-
-    if (ap) {
-        int d = clamp(((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1, -tc0, tc0);
-        write_px(p1pos, p1 + d);
+    int idx = clamp(int(pcs.qp), 0, 51);
+    int alpha = ALPHA_TABLE[idx], beta = BETA_TABLE[idx];
+    int p0 = ld_y(q - d), p1 = ld_y(q - 2 * d), p2 = ld_y(q - 3 * d);
+    int q0 = ld_y(q),     q1 = ld_y(q + d),     q2 = ld_y(q + 2 * d);
+    if (!(abs(p0 - q0) < alpha && abs(p1 - p0) < beta && abs(q1 - q0) < beta)) return;
+    bool ap = abs(p2 - p0) < beta, aq = abs(q2 - q0) < beta;
+    if (bs < 4u) {
+        ivec3 row = TC0_TABLE[idx];
+        int tc0 = bs == 1u ? row.x : (bs == 2u ? row.y : row.z);
+        int tc = tc0 + (ap ? 1 : 0) + (aq ? 1 : 0);
+        int delta = clamp((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3, -tc, tc);
+        st_y(q - d, p0 + delta);
+        st_y(q, q0 - delta);
+        if (ap) st_y(q - 2 * d, p1 + clamp((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1, -tc0, tc0));
+        if (aq) st_y(q + d,     q1 + clamp((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1, -tc0, tc0));
+    } else {
+        bool strong = abs(p0 - q0) < ((alpha >> 2) + 2);
+        if (ap && strong) {
+            int p3 = ld_y(q - 4 * d);
+            st_y(q - d,     (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+            st_y(q - 2 * d, (p2 + p1 + p0 + q0 + 2) >> 2);
+            st_y(q - 3 * d, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
+        } else {
+            st_y(q - d, (2 * p1 + p0 + q1 + 2) >> 2);
+        }
+        if (aq && strong) {
+            int q3 = ld_y(q + 3 * d);
+            st_y(q,         (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+            st_y(q + d,     (p0 + q0 + q1 + q2 + 2) >> 2);
+            st_y(q + 2 * d, (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
+        } else {
+            st_y(q, (2 * q1 + q0 + p1 + 2) >> 2);
+        }
     }
-    if (aq) {
-        int d = clamp(((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1, -tc0, tc0);
-        write_px(q1pos, q1 + d);
+}
+
+/* One chroma sample line (component c) across an edge, in chroma units. */
+void filter_chroma(ivec2 q, ivec2 d, int c, uint bs) {
+    if (bs == 0u) return;
+    int idx = clamp(qpc_of(clamp(int(pcs.qp), 0, 51)), 0, 51);
+    int alpha = ALPHA_TABLE[idx], beta = BETA_TABLE[idx];
+    int p0 = ld_c(q - d, c), p1 = ld_c(q - 2 * d, c);
+    int q0 = ld_c(q, c),     q1 = ld_c(q + d, c);
+    if (!(abs(p0 - q0) < alpha && abs(p1 - p0) < beta && abs(q1 - q0) < beta)) return;
+    if (bs < 4u) {
+        ivec3 row = TC0_TABLE[idx];
+        int tc = (bs == 1u ? row.x : (bs == 2u ? row.y : row.z)) + 1;
+        int delta = clamp((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3, -tc, tc);
+        st_c(q - d, c, p0 + delta);
+        st_c(q, c, q0 - delta);
+    } else {
+        st_c(q - d, c, (2 * p1 + p0 + q1 + 2) >> 2);
+        st_c(q, c,     (2 * q1 + q0 + p1 + 2) >> 2);
+    }
+}
+
+void sync() { memoryBarrierShared(); barrier(); }
+
+void filter_mb(uint mbx, uint mby, uint i) {
+    uint mb = mby * pcs.width_in_mbs + mbx;
+    ivec2 o = ivec2(4, 4);          /* local luma origin of this MB */
+    ivec2 oc = ivec2(2, 2);         /* local chroma origin of this MB */
+
+    /* Eight dependent steps: luma vertical edges 0..3, then horizontal
+     * edges 0..3 on invocations 0..15; chroma (independent of luma) runs on
+     * invocations 16..31 alongside the first four: vertical edges 0 and 4,
+     * then horizontal 0 and 4 (16..23 Cb, 24..31 Cr), bS from luma edges 0
+     * and 8. One barrier per step for both. */
+    for (uint step = 0u; step < 8u; step++) {
+        if (i < 16u) {
+            uint e = step & 3u;
+            if (step < 4u) {
+                if (e > 0u || mbx > 0u)
+                    filter_luma(o + ivec2(int(e) * 4, int(i)), ivec2(1, 0), bs_of(true, e, i / 4u));
+            } else {
+                if (e > 0u || mby > 0u)
+                    filter_luma(o + ivec2(int(i), int(e) * 4), ivec2(0, 1), bs_of(false, e, i / 4u));
+            }
+        } else if (i < 32u && step < 4u) {
+            uint r = i & 7u, c = (i >> 3) & 1u, ce = step & 1u;
+            if (step < 2u) {
+                if (ce > 0u || mbx > 0u)
+                    filter_chroma(oc + ivec2(int(ce) * 4, int(r)), ivec2(1, 0), int(c), bs_of(true, ce * 2u, r / 2u));
+            } else {
+                if (ce > 0u || mby > 0u)
+                    filter_chroma(oc + ivec2(int(r), int(ce) * 4), ivec2(0, 1), int(c), bs_of(false, ce * 2u, r / 2u));
+            }
+        }
+        sync();
+    }
+}
+
+void load_mb(ivec2 go, uint i, uint mbx, uint mby) {
+    ivec2 gc = go / 2;
+    uint mb = mby * pcs.width_in_mbs + mbx;
+    if (i == 0u) {
+        sNz = 0u; sNzL = 0u; sNzT = 0u;
+        sMv  = mvs[mb].mv;
+        sMvL = mbx > 0u ? mvs[mb - 1u].mv : ivec2(0);
+        sMvT = mby > 0u ? mvs[mb - pcs.width_in_mbs].mv : ivec2(0);
+    }
+    barrier();
+    if (pcs.is_intra == 0u) {
+        if (i < 16u && block_nonzero(mb, i)) atomicOr(sNz, 1u << i);
+        else if (i >= 16u && i < 20u && mbx > 0u && block_nonzero(mb - 1u, (i - 16u) * 4u + 3u)) atomicOr(sNzL, 1u << (i - 16u));
+        else if (i >= 20u && i < 24u && mby > 0u && block_nonzero(mb - pcs.width_in_mbs, 12u + (i - 20u))) atomicOr(sNzT, 1u << (i - 20u));
+    }
+    for (uint k = i; k < 400u; k += 64u) {
+        int lx = int(k % 20u), ly = int(k / 20u);
+        ivec2 g = go + ivec2(lx - 4, ly - 4);
+        sY[ly][lx] = (g.x >= 0 && g.y >= 0) ? int(round(imageLoad(frameImage, g).r * 255.0)) : 0;
+    }
+    for (uint k = i; k < 100u; k += 64u) {
+        int lx = int(k % 10u), ly = int(k / 10u);
+        ivec2 g = gc + ivec2(lx - 2, ly - 2);
+        vec4 t = (g.x >= 0 && g.y >= 0) ? imageLoad(uvImage, g) : vec4(0.0);
+        sU[ly][lx] = int(round(t.r * 255.0));
+        sV[ly][lx] = int(round(t.g * 255.0));
+    }
+}
+
+/* Writes back everything an edge of this MB can have modified: the MB, the
+ * 4 (luma) / 2 (chroma) columns of the left MB beside it and the rows of the
+ * top MB above it - not the top-left corner, which no edge of this MB
+ * touches (and which therefore is never written here). */
+void store_mb(ivec2 go, uint i) {
+    ivec2 gc = go / 2;
+    for (uint k = i; k < 400u; k += 64u) {
+        int lx = int(k % 20u), ly = int(k / 20u);
+        if (lx < 4 && ly < 4) continue;
+        ivec2 g = go + ivec2(lx - 4, ly - 4);
+        if (g.x < 0 || g.y < 0) continue;
+        imageStore(frameImage, g, vec4(float(sY[ly][lx]) / 255.0, 0.0, 0.0, 0.0));
+    }
+    for (uint k = i; k < 100u; k += 64u) {
+        int lx = int(k % 10u), ly = int(k / 10u);
+        if (lx < 2 && ly < 2) continue;
+        ivec2 g = gc + ivec2(lx - 2, ly - 2);
+        if (g.x < 0 || g.y < 0) continue;
+        imageStore(uvImage, g, vec4(float(sU[ly][lx]) / 255.0, float(sV[ly][lx]) / 255.0, 0.0, 0.0));
     }
 }
 
 void main() {
-    uint mb_x = gl_WorkGroupID.x;
-    uint mb_y = gl_WorkGroupID.y;
-    if (mb_x >= pcs.width_in_mbs || mb_y >= pcs.height_in_mbs) return;
-
-    uint lx = gl_LocalInvocationID.x;
-    uint ly = gl_LocalInvocationID.y;
-    ivec2 pos = ivec2(int(mb_x * 16u + lx), int(mb_y * 16u + ly));
-    if (pos.x >= int(pcs.frame_width) || pos.y >= int(pcs.frame_height)) return;
-
-    uint mb_idx = mb_y * pcs.width_in_mbs + mb_x;
-
-    if (pcs.pass == 0u) {
-        /* Vertical edges. Every pixel row is independent here (all six
-         * samples p2..q2 are at the same y), so no intra-workgroup barrier
-         * is needed - cross-workgroup ordering comes from the two-dispatch
-         * split in gpu_compute.c, not from anything in this shader. */
-        if (lx % 4u == 0u) {
-            bool mb_boundary = (lx == 0u);
-            bool has_neighbor = mb_boundary ? (mb_x > 0u) : true;
-            if (has_neighbor && pos.x - 3 >= 0 && pos.x + 2 < int(pcs.frame_width)) {
-                uint by = ly / 4u;
-                uint q_col = lx / 4u;
-                uint p_col = mb_boundary ? 3u : (lx / 4u - 1u);
-                uint q_mb = mb_idx;
-                uint p_mb = mb_boundary ? (mb_idx - 1u) : mb_idx;
-                uint bs = boundary_strength(mb_boundary, q_mb, by * 4u + q_col, p_mb, by * 4u + p_col);
-                filter_edge(pos - ivec2(1, 0), pos - ivec2(2, 0), pos - ivec2(3, 0),
-                            pos, pos + ivec2(1, 0), pos + ivec2(2, 0), bs);
+    uint mby = gl_WorkGroupID.x;
+    if (mby >= pcs.height_in_mbs) return;   /* uniform per workgroup */
+    uint i = gl_LocalInvocationID.x;
+    uint W = pcs.width_in_mbs;
+    for (uint mbx = 0u; mbx < W; mbx++) {
+        if (mby > 0u) {
+            if (i == 0u) {
+                uint need = min(mbx + 2u, W);
+                /* Bounded wait: if the row above never advances (a
+                 * scheduler that does not run lower workgroup IDs first,
+                 * which no known driver does), give up rather than hang the
+                 * GPU - a hung queue on this board takes the whole machine
+                 * down. Recorded in progress[height_in_mbs] for diagnosis;
+                 * the frame is then not bit-exact, but the stream survives.
+                 * The limit comes from the host (gpu_compute.c): a few
+                 * seconds' worth on the BC-250, effectively unlimited on
+                 * other devices, where a slow implementation (lavapipe) can
+                 * legitimately wait that long. */
+                uint spins = 0u;
+                while (atomicAdd(progress[mby - 1u], 0u) < need) {
+                    if (++spins > pcs.spin_limit) { atomicAdd(progress[pcs.height_in_mbs], 1u); break; }
+                }
             }
+            memoryBarrierImage();
+            barrier();
         }
-    } else {
-        /* Horizontal edges - transposed version of the above, dispatched
-         * only after pass 0's writes are barrier-visible. */
-        if (ly % 4u == 0u) {
-            bool mb_boundary = (ly == 0u);
-            bool has_neighbor = mb_boundary ? (mb_y > 0u) : true;
-            if (has_neighbor && pos.y - 3 >= 0 && pos.y + 2 < int(pcs.frame_height)) {
-                uint bx = lx / 4u;
-                uint q_row = ly / 4u;
-                uint p_row = mb_boundary ? 3u : (ly / 4u - 1u);
-                uint q_mb = mb_idx;
-                uint p_mb = mb_boundary ? (mb_idx - pcs.width_in_mbs) : mb_idx;
-                uint bs = boundary_strength(mb_boundary, q_mb, q_row * 4u + bx, p_mb, p_row * 4u + bx);
-                filter_edge(pos - ivec2(0, 1), pos - ivec2(0, 2), pos - ivec2(0, 3),
-                            pos, pos + ivec2(0, 1), pos + ivec2(0, 2), bs);
-            }
-        }
+        ivec2 go = ivec2(int(mbx) * 16, int(mby) * 16);
+        load_mb(go, i, mbx, mby);
+        sync();
+        filter_mb(mbx, mby, i);          /* ends with sync() */
+        store_mb(go, i);
+        memoryBarrierImage();
+        barrier();
+        memoryBarrier();
+        if (i == 0u) atomicExchange(progress[mby], mbx + 1u);
     }
 }

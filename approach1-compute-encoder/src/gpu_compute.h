@@ -156,6 +156,9 @@ typedef struct bc250_gpu_context {
     /* Encoding Buffers */
     VkBuffer mv_buffer;
     VkDeviceMemory mv_memory;
+    /* deblock_filter.comp row-progress counters (one uint per MB row). */
+    VkBuffer deblock_progress_buffer;
+    VkDeviceMemory deblock_progress_memory;
     
     VkBuffer residual_buffer;
     VkDeviceMemory residual_memory;
@@ -268,6 +271,11 @@ typedef struct bc250_gpu_context {
     /* Frame state */
     uint32_t frame_width;
     uint32_t frame_height;
+    /* Visible (pre-padding) size of the current input, or 0 = no padding to
+     * fill. Set by the encoder from the SPS cropping window before each
+     * dispatch; see pad_replicate_edges() in gpu_compute.c. */
+    uint32_t pad_visible_width;
+    uint32_t pad_visible_height;
     
     /* Device properties */
     VkPhysicalDeviceProperties dev_props;

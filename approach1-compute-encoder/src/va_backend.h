@@ -110,6 +110,7 @@ struct bc250_context {
     int num_render_targets;
     VASurfaceID current_render_target;
     VABufferID coded_buf_id;
+    unsigned int last_packed_header_type;  /* VAEncPackedHeaderType of the last packed-header parameter buffer */
 
     /* VAEntrypointVideoProc. No encoder, no decoder: one surface in,
      * one surface out, scaled.
