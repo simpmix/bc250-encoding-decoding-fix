@@ -113,12 +113,85 @@ static void test_sps_pps_generation(void) {
     printf("[PASS] SPS/PPS serialization test: SPS %zu bytes, PPS %zu bytes\n", sps_bytes, pps_bytes);
 }
 
+static void test_sps_vui_video_signal(void) {
+    /* 1. High-profile SPS with timing info, custom SAR, and full BT.709 VUI colour metadata */
+    h264_sps_t src;
+    h264_sps_default(&src, 1920, 1080, 60, PROFILE_HIGH);
+    src.vui_present = true;
+    src.sar_width = 16;
+    src.sar_height = 9;
+    src.timing_info_present = true;
+    src.num_units_in_tick = 1;
+    src.time_scale = 120;
+    src.video_signal_type_present = true;
+    src.video_format = 2; /* NTSC */
+    src.video_full_range = true;
+    src.colour_description_present = true;
+    src.colour_primaries = 1;         /* BT.709 */
+    src.transfer_characteristics = 1; /* BT.709 */
+    src.matrix_coefficients = 1;      /* BT.709 */
+
+    uint8_t buf[256];
+    size_t len = bs_write_sps(buf, sizeof(buf), &src);
+    assert(len > 5);
+
+    h264_sps_t dst = {0};
+    assert(h264_parse_sps_video_signal(buf, len, &dst) == 1);
+    assert(dst.video_signal_type_present == true);
+    assert(dst.video_format == 2);
+    assert(dst.video_full_range == true);
+    assert(dst.colour_description_present == true);
+    assert(dst.colour_primaries == 1);
+    assert(dst.transfer_characteristics == 1);
+    assert(dst.matrix_coefficients == 1);
+
+    /* 2. Baseline profile with video_signal_type_present but no colour_description */
+    h264_sps_default(&src, 1280, 720, 30, PROFILE_BASELINE);
+    src.vui_present = true;
+    src.sar_width = 1;
+    src.sar_height = 1;
+    src.video_signal_type_present = true;
+    src.video_format = 5; /* unspecified */
+    src.video_full_range = true;
+    src.colour_description_present = false;
+    len = bs_write_sps(buf, sizeof(buf), &src);
+    assert(len > 5);
+
+    dst = (h264_sps_t){0};
+    assert(h264_parse_sps_video_signal(buf, len, &dst) == 1);
+    assert(dst.video_signal_type_present == true);
+    assert(dst.video_format == 5);
+    assert(dst.video_full_range == true);
+    assert(dst.colour_description_present == false);
+
+    /* 3. SPS without video_signal_type_present returns 0 */
+    h264_sps_default(&src, 640, 480, 30, PROFILE_MAIN);
+    src.video_signal_type_present = false;
+    len = bs_write_sps(buf, sizeof(buf), &src);
+    assert(len > 5);
+    dst = (h264_sps_t){0};
+    assert(h264_parse_sps_video_signal(buf, len, &dst) == 0);
+
+    /* 4. Non-SPS NAL (PPS) and invalid inputs return 0 safely */
+    h264_pps_t pps;
+    h264_pps_default(&pps, 0, true, 26);
+    len = bs_write_pps(buf, sizeof(buf), &pps);
+    assert(len > 5);
+    assert(h264_parse_sps_video_signal(buf, len, &dst) == 0);
+    assert(h264_parse_sps_video_signal(NULL, 0, &dst) == 0);
+    assert(h264_parse_sps_video_signal(buf, 3, &dst) == 0);
+    assert(h264_parse_sps_video_signal(buf, len, NULL) == 0);
+
+    printf("[PASS] SPS VUI video signal parsing & serialization test\n");
+}
+
 int main(void) {
     printf("=== Running BC-250 Bitstream Unit Tests ===\n");
     test_exp_golomb_unsigned();
     test_exp_golomb_signed();
     test_emulation_prevention();
     test_sps_pps_generation();
+    test_sps_vui_video_signal();
     printf("=== All Bitstream Tests Passed Successfully! ===\n");
     return 0;
 }

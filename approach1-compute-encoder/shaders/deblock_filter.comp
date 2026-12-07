@@ -349,7 +349,10 @@ void main() {
                  * legitimately wait that long. */
                 uint spins = 0u;
                 while (atomicAdd(progress[mby - 1u], 0u) < need) {
-                    if (++spins > pcs.spin_limit) { atomicAdd(progress[pcs.height_in_mbs], 1u); break; }
+                    if (pcs.spin_limit != 0xFFFFFFFFu && ++spins > pcs.spin_limit) {
+                        atomicAdd(progress[pcs.height_in_mbs], 1u);
+                        break;
+                    }
                 }
             }
             memoryBarrierImage();

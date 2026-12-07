@@ -14,6 +14,7 @@
 #endif
 
 #include "va_backend.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -1132,6 +1133,7 @@ VAStatus bc250_BeginPicture(VADriverContextP ctx, VAContextID context, VASurface
     bc250_context *c = &data->contexts[context];
     c->current_render_target = render_target;
     c->coded_buf_id = VA_INVALID_ID;
+    c->last_packed_header_type = 0;
 
     c->h264_state.has_seq = 0;
     c->h264_state.has_pic = 0;
@@ -1504,14 +1506,18 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                  * sequence header is the only place VA-API carries the colour
                  * signalling (range/primaries/transfer/matrix): remember its
                  * type so the data buffer that follows can be mined for it. */
-                if (b->size >= sizeof(VAEncPackedHeaderParameterBuffer))
+                if (b->data && (size_t)b->size * b->num_elements >= sizeof(VAEncPackedHeaderParameterBuffer))
                     c->last_packed_header_type = ((VAEncPackedHeaderParameterBuffer *)b->data)->type;
+                else
+                    c->last_packed_header_type = 0;
                 break;
-            case VAEncPackedHeaderDataBufferType:
-                if (c->h264_enc && c->last_packed_header_type == VAEncPackedHeaderSequence && b->data && b->size > 0)
-                    h264_encoder_set_video_signal_from_sps(c->h264_enc, (const uint8_t *)b->data, b->size);
+            case VAEncPackedHeaderDataBufferType: {
+                size_t packed_size = (size_t)b->size * b->num_elements;
+                if (c->h264_enc && c->last_packed_header_type == VAEncPackedHeaderSequence && b->data && packed_size > 0)
+                    h264_encoder_set_video_signal_from_sps(c->h264_enc, (const uint8_t *)b->data, packed_size);
                 c->last_packed_header_type = 0;
                 break;
+            }
 
             default:
                 break;
@@ -1798,9 +1804,16 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
 static uint64_t sync_surface_settle_ns(void) {
     const char *e = getenv("BC250_SYNC_SURFACE_TIMEOUT_MS");
     if (e && *e) {
-        int ms = atoi(e);
-        if (ms > 0) return (uint64_t)ms * 1000000ULL;
-        if (ms == 0) return UINT64_MAX;
+        char *end = NULL;
+        errno = 0;
+        long ms = strtol(e, &end, 10);
+        if (end != e && *end == '\0' && errno == 0) {
+            if (ms > 0) {
+                if ((uint64_t)ms >= UINT64_MAX / 1000000ULL) return UINT64_MAX;
+                return (uint64_t)ms * 1000000ULL;
+            }
+            if (ms == 0) return UINT64_MAX;
+        }
     }
     return 2000ULL * 1000000ULL;
 }
@@ -1845,9 +1858,10 @@ VAStatus bc250_SyncSurface(VADriverContextP ctx, VASurfaceID render_target) {
              * OPERATION_FAILED made ffmpeg/OBS abort the whole encode with
              * "Input/output error". The extra wait is still bounded, so a
              * GPU that really hangs is reported instead of blocking forever. */
-            static int settle_log_count = 0;
+            static atomic_int settle_log_count = 0;
             sync_res = gpu_compute_settle_slot(&data->gpu, slot, sync_surface_settle_ns());
-            if (settle_log_count++ < 5 || (settle_log_count % 300 == 0)) {
+            int nlog = atomic_fetch_add_explicit(&settle_log_count, 1, memory_order_relaxed);
+            if (nlog < 5 || ((nlog + 1) % 300 == 0)) {
                 fprintf(stderr, "[bc250] vaSyncSurface: GPU fence late, waited for the surface to be released (%s)\n",
                         sync_res == 0 ? "ok" : "still pending");
             }
