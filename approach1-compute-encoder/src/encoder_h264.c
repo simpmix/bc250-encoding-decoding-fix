@@ -261,6 +261,9 @@ struct h264_encoder {
     h264_x264_t *x264_fallback;
     bool x264_fallback_active;
     uint32_t x264_fallback_streak;
+    uint64_t x264_fallback_window_bits;
+    uint64_t x264_fallback_window_target;
+    uint32_t x264_fallback_window_frames;
     uint8_t *x264_y, *x264_uv;      /* the surface, read back as NV12 */
     size_t x264_cap;
 #endif
@@ -1965,6 +1968,22 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
      * to treat RC_LOW_LATENCY as CBR-intent-compatible too, since it is
      * still fundamentally a bitrate-target mode, just tuned for faster
      * reaction, not an opt-out of hitting the target the way real VBR is. */
+    /* The corrected compute encoder is much less compressive than the old
+     * shared H.264/HEVC QP model assumed: measured fixed-QP output at
+     * 1080p60 puts 5-10 Mbps close to QP 34-38, while the inherited model
+     * starts in the low/mid 20s. That mismatch does not eventually prevent
+     * convergence, but it guarantees a large first-GOP bitrate overshoot.
+     * Start conservatively high; CBR filler hides undershoot, while nothing
+     * can remove an initial overshoot. BC250_H264_RC_QP_BIAS can tune or
+     * disable this for content-specific measurements. */
+    encoder->rc.qp_bias = 12;
+    {
+        const char *bias_env = getenv("BC250_H264_RC_QP_BIAS");
+        if (bias_env && *bias_env) {
+            int bias = atoi(bias_env);
+            if (bias >= -12 && bias <= 24) encoder->rc.qp_bias = bias;
+        }
+    }
     rc_init(&encoder->rc, RC_LOW_LATENCY, bitrate, (double)encoder->fps, width, height);
     encoder->last_frame_sad = 0;
     encoder->qp_hint_applied = -1; /* no explicit QP hint applied yet - see h264_encoder_set_qp() */
@@ -2300,6 +2319,22 @@ bool h264_encoder_uses_x264(const h264_encoder_t *encoder) {
     return false;
 #endif
 }
+
+#ifdef BC250_HAVE_X264
+/* Sustained-overshoot fallback threshold, in percent of the requested rate.
+ * 103% is deliberately tight: strict CBR consumers normally care about a few
+ * percent, and filler makes the measured stream unable to average below the
+ * target whenever real coded frames undershoot it. */
+static uint32_t h264_x264_fallback_percent(void)
+{
+    const char *env = getenv("BC250_H264_X264_FALLBACK_PERCENT");
+    if (env && *env) {
+        int v = atoi(env);
+        if (v >= 101 && v <= 200) return (uint32_t)v;
+    }
+    return 103;
+}
+#endif
 
 /* Choose frame type and QP and put this frame's GPU work in flight without
  * waiting for it. See h264_encoder_submit_frame()'s header doc for why the
@@ -3668,38 +3703,71 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
      * cleanly. The switch is permanent because the two encoders maintain
      * independent reference state; flipping back and forth would either
      * corrupt prediction or spend keyframes faster than it saves bits. */
-    if (!is_idr && encoder->x264_fallback && !encoder->x264_fallback_active &&
+    if (encoder->x264_fallback && !encoder->x264_fallback_active &&
         encoder->rc.mode != RC_CQP && encoder->icq_quality <= 0 &&
         encoder->rc.target_bits_per_frame > 0) {
         const uint64_t target_bits = encoder->rc.target_bits_per_frame;
         const uint64_t real_bits = (uint64_t)real_coded_bytes * 8;
-        const bool saturated = qp >= encoder->rc.qp_max;
-        const bool excessive = real_bits * 4 > target_bits * 5; /* > 1.25x */
+        const uint32_t fallback_percent = h264_x264_fallback_percent();
+        const bool saturated = !is_idr && qp >= encoder->rc.qp_max;
+        const bool excessive = real_bits * 100 > target_bits * fallback_percent;
         /* Low bitrates fail fast through the QP-saturation path above. A
-         * separate slower path catches targets the controller could in
-         * principle reach but persistently fails to track in real scenes:
-         * after a two-second settling window, require the recent-frame EMA
-         * itself to remain above 1.25x target. This avoids switching merely
-         * because the startup IDR/PI transient is large, while still
-         * correcting sustained real-client overshoot. */
-        const bool settled = encoder->frame_count >= (uint32_t)(encoder->fps * 2);
-        const bool sustained_overshoot = settled &&
-            encoder->rc.ema_frame_bits * 4 > (double)target_bits * 5;
-        if ((saturated && excessive) || sustained_overshoot) {
+         * separate slower path below catches targets the controller could in
+         * principle reach but persistently fails to track in real scenes. */
+        bool activate = false;
+        if (saturated && excessive) {
             if (encoder->x264_fallback_streak < UINT32_MAX)
                 encoder->x264_fallback_streak++;
+            activate = encoder->x264_fallback_streak >= 24;
         } else {
             encoder->x264_fallback_streak = 0;
         }
-        const uint32_t required = sustained_overshoot ? 30 : 24;
-        if (encoder->x264_fallback_streak >= required) {
+
+        /* Average-rate window. The frame-size EMA is not a valid trigger for
+         * ordinary CBR overshoot: complex frames alternate with padded simple
+         * frames, so the EMA can dip below threshold even while the one-second
+         * average remains high. Measure complete one-second windows instead.
+         * The first second is a settling window; with the corrected startup
+         * QP bias it is no longer dominated by the old huge first-GOP error. */
+        uint64_t window_bits = 0, window_target = 0;
+        uint32_t window_frames = 0;
+        const uint64_t emitted_bits = (uint64_t)total_written * 8;
+        if (!activate) {
+            if (encoder->frame_count < encoder->fps) {
+                encoder->x264_fallback_window_bits = 0;
+                encoder->x264_fallback_window_target = 0;
+                encoder->x264_fallback_window_frames = 0;
+            } else {
+                /* Unlike the rate controller's feedback input, this trigger
+                 * intentionally uses post-filler emitted bits. Filler really
+                 * is transmitted to the client, and measuring only entropy
+                 * bits misses the asymmetric overshoot created when simple
+                 * frames are padded up to target while complex frames exceed
+                 * it. */
+                encoder->x264_fallback_window_bits += emitted_bits;
+                encoder->x264_fallback_window_target += target_bits;
+                encoder->x264_fallback_window_frames++;
+                if (encoder->x264_fallback_window_frames >= encoder->fps) {
+                    window_bits = encoder->x264_fallback_window_bits;
+                    window_target = encoder->x264_fallback_window_target;
+                    window_frames = encoder->x264_fallback_window_frames;
+                    activate = window_bits * 100 > window_target * fallback_percent;
+                    encoder->x264_fallback_window_bits = 0;
+                    encoder->x264_fallback_window_target = 0;
+                    encoder->x264_fallback_window_frames = 0;
+                }
+            }
+        }
+
+        if (activate) {
             encoder->x264_fallback_active = true;
             encoder->force_idr = true;
             fprintf(stderr, "[bc250-h264] compute backend cannot track %u bps at QP %d "
-                            "(%llu bits vs target %llu for %u frames); switching to x264 CPU backend\n",
+                            "(%llu bits vs target %llu over %u frames); switching to x264 CPU backend\n",
                     encoder->rc.target_bitrate, qp,
-                    (unsigned long long)real_bits, (unsigned long long)target_bits,
-                    encoder->x264_fallback_streak);
+                    (unsigned long long)(window_bits ? window_bits : real_bits),
+                    (unsigned long long)(window_target ? window_target : target_bits),
+                    window_frames ? window_frames : encoder->x264_fallback_streak);
         }
     }
 #endif

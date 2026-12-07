@@ -58,7 +58,7 @@ static int get_configured_qp_min(void) {
     return 12;
 }
 
-static int rc_estimate_base_qp(uint32_t bitrate, double fps, uint32_t width, uint32_t height) {
+static int rc_estimate_base_qp(uint32_t bitrate, double fps, uint32_t width, uint32_t height, int qp_bias) {
     double pixels_per_sec = (double)width * (double)height * (fps > 0 ? fps : 60.0);
     if (pixels_per_sec <= 0.0) return (int)RC_QP_REF;
 
@@ -66,7 +66,7 @@ static int rc_estimate_base_qp(uint32_t bitrate, double fps, uint32_t width, uin
     if (bpp <= 0.0) return 51;
 
     double qp = RC_QP_REF - RC_QP_PER_DOUBLING * (log(bpp / RC_BPP_REF) / log(2.0));
-    int qp_i = (int)lround(qp);
+    int qp_i = (int)lround(qp) + qp_bias;
     int qp_min = get_configured_qp_min();
     if (qp_i < qp_min) qp_i = qp_min;
     if (qp_i > 51) qp_i = 51;
@@ -99,7 +99,7 @@ void rc_init(rate_control_t *rc, rc_mode_t mode, uint32_t bitrate, double fps,
 
     rc->buffer_fullness = rc->buffer_size / 2;
 
-    int base_qp = rc_estimate_base_qp(rc->target_bitrate, rc->framerate, width, height);
+    int base_qp = rc_estimate_base_qp(rc->target_bitrate, rc->framerate, width, height, rc->qp_bias);
     if (mode == RC_CQP && rc->current_qp >= 12 && rc->current_qp <= 51) {
         base_qp = rc->current_qp;
     }
@@ -207,7 +207,7 @@ void rc_update_bitrate(rate_control_t *rc, uint32_t bitrate, uint32_t width, uin
         }
     }
 
-    int new_base = rc_estimate_base_qp(rc->target_bitrate, rc->framerate, rc->width, rc->height);
+    int new_base = rc_estimate_base_qp(rc->target_bitrate, rc->framerate, rc->width, rc->height, rc->qp_bias);
     int qp_diff = new_base - rc->base_qp;
     rc->base_qp = new_base;
     rc->current_qp += qp_diff;
