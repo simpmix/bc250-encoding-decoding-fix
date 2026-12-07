@@ -16,7 +16,7 @@
 
 Name:           bc250-vaapi
 Epoch:          1
-Version:        0.5.6
+Version:        0.5.7
 Release:        1%{?dist}
 Summary:        VA-API video encoding and decoding for the AMD BC-250
 
@@ -121,6 +121,14 @@ install -Dpm 0755 packaging/common/60-bc250-vaapi \
 %{_prefix}/lib/systemd/user-environment-generators/60-bc250-vaapi
 
 %changelog
+* Mon Dec 07 2026 BC-250 Project Contributors <support@bc250.org> - 1:0.5.7-1
+- Bit-exact ITU-T H.264 deblocking filter (chroma filtering, strong bS=4, MB raster order)
+- Edge-replication padding for cropped 1080p surfaces with coded-dimension crop and surface bounds guards
+- Propagate VUI colour metadata from client packed SPS headers into driver SPS
+- Bounded vaSyncSurface() settle wait with per-surface slot tracking and Tier 3 failover decoupling
+- Fix chroma-DC P_Skip misindexing drift and add encoder/decoder drift harness
+- Add SyncSurfaceTimeoutTest, SPS VUI and VA-API integration tests, and compiler warning cleanups
+
 * Wed Nov 11 2026 BC-250 Project Contributors <support@bc250.org> - 1:0.5.6-1
 - AVX2 256-bit residual addition SIMD with 16-bit signed saturating overflow protection
 - AVX2/SSE2 SIMD acceleration for 10-bit integer-pel HEVC motion compensation

@@ -35,9 +35,9 @@ This script verifies:
 * VA-API entrypoints and profiles with `vainfo`.
 * Performs a 100-frame hardware encode test.
 
-## 3. Unit Test Suite (13 Test Suites)
+## 3. Unit Test Suite (15 Test Suites)
 
-Run the internal CTest test suite covering bitstream writers, CABAC/CAVLC entropy, motion estimation kernels, dynamic governor, VA-API entrypoints, and runtime CPU backends:
+Run the internal CTest test suite covering bitstream writers, CABAC/CAVLC entropy, motion estimation kernels, dynamic governor, VA-API entrypoints, timeout recovery, and runtime CPU backends:
 
 ```bash
 cd approach1-compute-encoder
@@ -46,20 +46,22 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 ```
 
-All 13 test suites pass cleanly headless:
+All 15 test suites pass cleanly headless:
 1. `BitstreamTest`
 2. `CavlcUnitTest`
 3. `VaApiDriverTest`
-4. `EncodeBitstreamTest`
-5. `HevcEncodeBitstreamTest`
-6. `CpuSimdMeTest`
-7. `DynamicGovernorTest`
-8. `CabacRoundtripTest`
-9. `McUnitTest`
-10. `IntraPredUnitTest`
-11. `HevcTransformUnitTest`
-12. `X264BackendTest` (libx264 dynamic dlopen probing, profiles, rate control, and preset selection)
-13. `X265BackendTest` (libx265 dynamic dlopen probing, single-frame zero latency contract, 10-bit P010, and dynamic bitrate reconfiguration)
+4. `SyncSurfaceTimeoutTest` (`BC250_GPU_TIMEOUT_MS=1` `vaSyncSurface()` settle & bitstream regression)
+5. `EncodeBitstreamTest`
+6. `HevcEncodeBitstreamTest`
+7. `CpuSimdMeTest`
+8. `DynamicGovernorTest`
+9. `CabacRoundtripTest`
+10. `McUnitTest`
+11. `IntraPredUnitTest`
+12. `HevcTransformUnitTest`
+13. `HevcMcUnitTest` (8-bit & 10-bit HEVC SIMD motion compensation and saturating residual addition)
+14. `X264BackendTest` (libx264 dynamic dlopen probing, profiles, rate control, and preset selection)
+15. `X265BackendTest` (libx265 dynamic dlopen probing, single-frame zero latency contract, 10-bit P010, and dynamic bitrate reconfiguration)
 
 ## 4. Official ITU JCT-VC HEVC Conformance Harness
 
@@ -157,3 +159,14 @@ Verify that the 32-bit companion driver links cleanly without text relocations:
 readelf -h /usr/lib32/dri/bc250_drv_video.so | grep -E 'Class|Machine'
 readelf -d /usr/lib32/dri/bc250_drv_video.so | grep -E 'TEXTREL|NEEDED'
 ```
+
+## 9. Encoder Drift Verification & Timeout Repro Tools
+
+* **Bit-Exact Encoder vs Decoder Drift Harness** ([`tools/drift-harness/README.md`](../tools/drift-harness/README.md)):
+  Compares every H.264 compute encoder reconstruction frame bit-for-bit against FFmpeg's decoded output across `BC250_DUMP_RECON_FRAMES=1`, optional bounded frame windows (`BC250_DUMP_START` / `BC250_DUMP_COUNT`), and `BC250_DUMP_BITSTREAM`:
+  ```bash
+  cd tools/drift-harness
+  ./run.sh t720 "testsrc2=s=1280x720:r=60" 30 1280 720
+  ```
+* **VA-API Fence Timeout Repro**:
+  Run `./tools/repro_sync_timeout.sh` to reproduce and verify `vaSyncSurface()` contention handling with `ffmpeg` (`BC250_GPU_TIMEOUT_MS=1`).

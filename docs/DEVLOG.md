@@ -4518,3 +4518,21 @@ Detailed architectural audit of [`approach1-compute-encoder/src/`](file:///D:/Ka
 ### 43.6 Dedicated Motion Compensation Unit Test Suite
 * Added [`approach1-compute-encoder/tests/test_hevc_mc.c`](file:///D:/Kai/bc250-encoding-decoding-fix/approach1-compute-encoder/tests/test_hevc_mc.c) covering residual addition saturation, edge cases, random inputs, integer-pel motion, fractional sub-pel motion, bi-prediction, and whole-sample bi-prediction.
 * Integrated test into CTest runner as `HevcMcUnitTest`.
+
+## 44. Release v0.5.7: Bit-Exact H.264 Deblocking, SPS VUI Colour, Edge Padding & SyncSurface Recovery
+
+### 44.1 Bit-Exact ITU-T H.264 Deblocking & Chroma Drift Elimination (PR #66 + Review Fixes)
+* Replaced the simplified deblock pass in [`approach1-compute-encoder/shaders/deblock_filter.comp`](../approach1-compute-encoder/shaders/deblock_filter.comp) with chroma filtering, strong `bS = 4` luma/chroma edge filtering, and ITU-T H.264 §8.7 macroblock raster ordering coordinated across row workgroups via a 2-MB-lag progress buffer (`deblock_progress_buffer`), guarded with `pcs.spin_limit != 0xFFFFFFFFu` explicitly instead of uint32 overflow wraparound and view checks in [`approach1-compute-encoder/src/gpu_compute.c`](../approach1-compute-encoder/src/gpu_compute.c).
+* Removed the `quality_level >= 5` chroma-DC `P_Skip` shortcut in [`approach1-compute-encoder/src/encoder_h264.c`](../approach1-compute-encoder/src/encoder_h264.c) and added [`tools/drift-harness/`](../tools/drift-harness/README.md) plus `BC250_DUMP_BITSTREAM` / `BC250_DUMP_START` / `BC250_DUMP_COUNT` diagnostics.
+
+### 44.2 Edge-Replication MB Padding & SPS VUI Colour Signalling
+* Implemented `pad_replicate_edges()` in `gpu_compute.c` to replicate edge columns/rows into macroblock-alignment padding before encoding, fixed `encoder_h264.c` to compute `pad_visible_width`/`pad_visible_height` from MB-aligned coded dimensions (`width_in_mbs * 16`, `height_in_mbs * 16`) with crop bounds checks, clamped copies in `pad_replicate_edges()` to actual `gpu_image_t` dimensions, and added `VK_PIPELINE_STAGE_TRANSFER_BIT` to `wait_stage_mask` in `gpu_compute_end_picture()`.
+* Added `h264_parse_sps_video_signal()` in [`approach1-compute-encoder/src/bitstream.c`](../approach1-compute-encoder/src/bitstream.c) to extract VUI colour signalling from client `VAEncPackedHeaderSequence` buffers in [`approach1-compute-encoder/src/va_backend.c`](../approach1-compute-encoder/src/va_backend.c), resetting `last_packed_header_type` per picture and validating buffer sizes cleanly.
+
+### 44.3 `vaSyncSurface()` Settle Recovery & Slot/Failover Hardening (PR #65 + Follow-ups)
+* Added `gpu_compute_settle_slot()` and `dynamic_governor_update_skipped()` so late GPU fences settle within `BC250_SYNC_SURFACE_TIMEOUT_MS` (default `2000 ms` on GPU hardware, `15000 ms` on software Vulkan `VK_PHYSICAL_DEVICE_TYPE_CPU`, parsed via `strtol()`) instead of failing immediately with `VA_STATUS_ERROR_OPERATION_FAILED`.
+* Added per-surface `gpu_slot` tracking (`h264_encoder_last_gpu_slot()`) across synchronous, pipelined, HEVC, and VPP paths and split internal timeout `resync_idr` from explicit `force_idr` so `GOV_TIER_3_FAILOVER` (`!is_idr`) still emits cooldown `P_Skip` frames cleanly.
+
+### 44.4 Warning Cleanups, Tests, Docs & v0.5.7 Synchronization
+* Resolved compiler truncation and unused-variable warnings in `telemetry.c`, `tools/bc250_stats.c`, and `encoder_h265.c`, converted log counters to C11 atomics, and applied explicit `open(..., 0600/0644) + fdopen()` file creation modes.
+* Added `SyncSurfaceTimeoutTest`, SPS VUI tests in [`tests/test_bitstream.c`](../approach1-compute-encoder/tests/test_bitstream.c), packed-SPS/crop-clamp/Tier-3 VA-API tests in [`tests/test_va_api.c`](../approach1-compute-encoder/tests/test_va_api.c), updated [`README.md`](../README.md) and [`docs/testing-guide.md`](../docs/testing-guide.md), and synchronized packaging manifests and tools to `v0.5.7`.

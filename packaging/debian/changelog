@@ -1,3 +1,15 @@
+bc250-vaapi (0.5.7-1) unstable; urgency=medium
+
+  * Bit-exact ITU-T H.264 deblock shader (chroma filtering, strong bS=4, MB raster order via 2-MB-lag row walkers).
+  * Edge-replication MB padding for cropped resolutions (e.g. 1080p in 1088) with coded-dimension crop and surface bounds guards.
+  * Propagate client VAEncPackedHeaderSequence VUI colour metadata into driver SPS headers.
+  * Bounded vaSyncSurface() settle wait on GPU fence timeouts, per-surface GPU slot tracking, and Tier 3 failover resync decoupling.
+  * Remove quality_level chroma-DC P_Skip misindexing drift, force IDR resync after GPU sync failures, and bump live fence timeout to 50ms.
+  * Add encoder/decoder drift harness, SyncSurfaceTimeoutTest, SPS VUI unit tests, and warning cleanups.
+  * Synchronize packaging and versioning to 0.5.7.
+
+ -- BC-250 Project Contributors <support@bc250.org>  Mon, 07 Dec 2026 09:15:00 +0530
+
 bc250-vaapi (0.5.6-1) unstable; urgency=medium
 
   * AVX2 256-bit residual addition SIMD with 16-bit signed saturating overflow protection.

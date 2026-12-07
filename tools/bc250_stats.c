@@ -1,4 +1,4 @@
-/* bc250-encoding-decoding-fix v0.5.6 - https://github.com/simpmix/bc250-encoding-decoding-fix */
+/* bc250-encoding-decoding-fix v0.5.7 - https://github.com/simpmix/bc250-encoding-decoding-fix */
 /*
  * Copyright (c) 2026 BC-250 Project Contributors
  * SPDX-License-Identifier: GPL-3.0-only
@@ -353,7 +353,7 @@ int main(int argc, char **argv) {
                     struct dirent *ent;
                     while ((ent = readdir(d)) != NULL) {
                         if (strncmp(ent->d_name, "bc250_stats_", 12) == 0) {
-                            static char cand[256];
+                            static char cand[512];
                             snprintf(cand, sizeof(cand), "/tmp/%s", ent->d_name);
                             if (read_telemetry_snapshot(cand, &data) == 0) {
                                 shm_path = cand;

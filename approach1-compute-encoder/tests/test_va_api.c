@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include "va_backend.h"
+#include "bitstream.h"
 
 #ifndef VA_RC_ICQ
 #define VA_RC_ICQ 0x00000040
@@ -672,6 +673,186 @@ int main(void) {
         ctx.vtable->vaDestroyBuffer(&ctx, mfs_buf);
     }
     printf("[PASS] Quality level presets and max frame size constraints verified for H.264 and HEVC\n");
+
+    /* 15. Packed-SPS VUI propagation, cropped 1080p edge padding clamp & SyncSurface slot tracking */
+    {
+        VAConfigAttrib packed_attr = { .type = VAConfigAttribEncPackedHeaders, .value = 0 };
+        status = ctx.vtable->vaGetConfigAttributes(&ctx, VAProfileH264Main, VAEntrypointEncSlice, &packed_attr, 1);
+        assert(status == VA_STATUS_SUCCESS);
+        assert((packed_attr.value & VA_ENC_PACKED_HEADER_SEQUENCE) != 0);
+
+        VASurfaceID crop_surfs[2] = { VA_INVALID_ID, VA_INVALID_ID };
+        status = ctx.vtable->vaCreateSurfaces(&ctx, 320, 192, VA_RT_FORMAT_YUV420, 1, &crop_surfs[0]);
+        assert(status == VA_STATUS_SUCCESS);
+        status = ctx.vtable->vaCreateSurfaces(&ctx, 320, 180, VA_RT_FORMAT_YUV420, 1, &crop_surfs[1]);
+        assert(status == VA_STATUS_SUCCESS);
+
+        /* Untouched surface has no pending GPU work and must sync cleanly */
+        assert(ctx.vtable->vaSyncSurface(&ctx, crop_surfs[0]) == VA_STATUS_SUCCESS);
+
+        const char *prev_backend = getenv("BC250_H264_BACKEND");
+        char saved_backend[64] = {0};
+        if (prev_backend) snprintf(saved_backend, sizeof(saved_backend), "%s", prev_backend);
+        setenv("BC250_H264_BACKEND", "compute", 1);
+
+        VAContextID crop_ctx = VA_INVALID_ID;
+        status = ctx.vtable->vaCreateContext(&ctx, config_id, 320, 180, VA_PROGRESSIVE, crop_surfs, 2, &crop_ctx);
+        assert(status == VA_STATUS_SUCCESS);
+
+        VABufferID crop_coded = VA_INVALID_ID;
+        status = ctx.vtable->vaCreateBuffer(&ctx, crop_ctx, VAEncCodedBufferType, 320 * 192 * 3 / 2, 1, NULL, &crop_coded);
+        assert(status == VA_STATUS_SUCCESS);
+
+        /* Build a packed SPS carrying full-range BT.709 VUI colour metadata */
+        h264_sps_t packed_sps;
+        h264_sps_default(&packed_sps, 320, 180, 60, PROFILE_MAIN);
+        packed_sps.vui_present = true;
+        packed_sps.video_signal_type_present = true;
+        packed_sps.video_format = 5;
+        packed_sps.video_full_range = true;
+        packed_sps.colour_description_present = true;
+        packed_sps.colour_primaries = 1;
+        packed_sps.transfer_characteristics = 1;
+        packed_sps.matrix_coefficients = 1;
+        uint8_t packed_buf[256];
+        size_t packed_len = bs_write_sps(packed_buf, sizeof(packed_buf), &packed_sps);
+        assert(packed_len > 5);
+
+        /* Simulate a stale VAEncPackedHeaderPicture on an aborted picture; bc250_BeginPicture must reset it */
+        assert(ctx.vtable->vaBeginPicture(&ctx, crop_ctx, crop_surfs[0]) == VA_STATUS_SUCCESS);
+        VAEncPackedHeaderParameterBuffer stale_param;
+        memset(&stale_param, 0, sizeof(stale_param));
+        stale_param.type = VAEncPackedHeaderPicture;
+        VABufferID stale_param_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, crop_ctx, VAEncPackedHeaderParameterBufferType,
+                                          sizeof(stale_param), 1, &stale_param, &stale_param_buf) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaRenderPicture(&ctx, crop_ctx, &stale_param_buf, 1) == VA_STATUS_SUCCESS);
+        ctx.vtable->vaDestroyBuffer(&ctx, stale_param_buf);
+
+        assert(ctx.vtable->vaBeginPicture(&ctx, crop_ctx, crop_surfs[0]) == VA_STATUS_SUCCESS);
+
+        VAEncPackedHeaderParameterBuffer seq_hdr_param;
+        memset(&seq_hdr_param, 0, sizeof(seq_hdr_param));
+        seq_hdr_param.type = VAEncPackedHeaderSequence;
+        seq_hdr_param.bit_length = (unsigned int)(packed_len * 8);
+        VABufferID hdr_param_buf = VA_INVALID_ID, hdr_data_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, crop_ctx, VAEncPackedHeaderParameterBufferType,
+                                          sizeof(seq_hdr_param), 1, &seq_hdr_param, &hdr_param_buf) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaCreateBuffer(&ctx, crop_ctx, VAEncPackedHeaderDataBufferType,
+                                          1, (unsigned int)packed_len, packed_buf, &hdr_data_buf) == VA_STATUS_SUCCESS);
+
+        VAEncSequenceParameterBufferH264 cseq;
+        memset(&cseq, 0, sizeof(cseq));
+        cseq.picture_width_in_mbs = 20;
+        cseq.picture_height_in_mbs = 12;
+        cseq.frame_cropping_flag = 1;
+        cseq.frame_crop_bottom_offset = 6; /* 192 - 2*6 = 180 visible height */
+        VABufferID cseq_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, crop_ctx, VAEncSequenceParameterBufferType,
+                                          sizeof(cseq), 1, &cseq, &cseq_buf) == VA_STATUS_SUCCESS);
+
+        VAEncPictureParameterBufferH264 cpic;
+        memset(&cpic, 0, sizeof(cpic));
+        cpic.coded_buf = crop_coded;
+        cpic.pic_init_qp = 26;
+        cpic.pic_fields.bits.idr_pic_flag = 1;
+        VABufferID cpic_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, crop_ctx, VAEncPictureParameterBufferType,
+                                          sizeof(cpic), 1, &cpic, &cpic_buf) == VA_STATUS_SUCCESS);
+
+        VABufferID frame0_bufs[4] = { hdr_param_buf, hdr_data_buf, cseq_buf, cpic_buf };
+        assert(ctx.vtable->vaRenderPicture(&ctx, crop_ctx, frame0_bufs, 4) == VA_STATUS_SUCCESS);
+
+        /* Non-numeric settle timeout env var must fall back to default settle wait */
+        setenv("BC250_SYNC_SURFACE_TIMEOUT_MS", "invalid", 1);
+        assert(ctx.vtable->vaEndPicture(&ctx, crop_ctx) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaSyncSurface(&ctx, crop_surfs[0]) == VA_STATUS_SUCCESS);
+        unsetenv("BC250_SYNC_SURFACE_TIMEOUT_MS");
+
+        void *mapped_crop = NULL;
+        assert(ctx.vtable->vaMapBuffer(&ctx, crop_coded, &mapped_crop) == VA_STATUS_SUCCESS && mapped_crop);
+        const VACodedBufferSegment *cseg = (const VACodedBufferSegment *)mapped_crop;
+        assert(cseg->size > 0 && cseg->buf != NULL);
+        h264_sps_t emitted_sps = {0};
+        assert(h264_parse_sps_video_signal((const uint8_t *)cseg->buf, cseg->size, &emitted_sps) == 1);
+        assert(emitted_sps.video_signal_type_present == true);
+        assert(emitted_sps.video_full_range == true);
+        assert(emitted_sps.colour_description_present == true);
+        assert(emitted_sps.colour_primaries == 1);
+        assert(emitted_sps.transfer_characteristics == 1);
+        assert(emitted_sps.matrix_coefficients == 1);
+        ctx.vtable->vaUnmapBuffer(&ctx, crop_coded);
+
+        /* Frame 1 onto unpadded 320x180 surface inside cropped 320x192 coded context (tests image-bounds clamp) */
+        cpic.pic_fields.bits.idr_pic_flag = 0;
+        VABufferID cpic_p_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, crop_ctx, VAEncPictureParameterBufferType,
+                                          sizeof(cpic), 1, &cpic, &cpic_p_buf) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaBeginPicture(&ctx, crop_ctx, crop_surfs[1]) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaRenderPicture(&ctx, crop_ctx, &cpic_p_buf, 1) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaEndPicture(&ctx, crop_ctx) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaSyncSurface(&ctx, crop_surfs[1]) == VA_STATUS_SUCCESS);
+
+        ctx.vtable->vaDestroyBuffer(&ctx, hdr_param_buf);
+        ctx.vtable->vaDestroyBuffer(&ctx, hdr_data_buf);
+        ctx.vtable->vaDestroyBuffer(&ctx, cseq_buf);
+        ctx.vtable->vaDestroyBuffer(&ctx, cpic_buf);
+        ctx.vtable->vaDestroyBuffer(&ctx, cpic_p_buf);
+        ctx.vtable->vaDestroyBuffer(&ctx, crop_coded);
+        ctx.vtable->vaDestroyContext(&ctx, crop_ctx);
+
+        /* Verify Tier 3 failover skips GPU submission and leaves surface gpu_slot == -1 */
+        setenv("BC250_FORCE_TIER", "3", 1);
+        VAContextID t3_ctx = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateContext(&ctx, config_id, 320, 180, VA_PROGRESSIVE, crop_surfs, 2, &t3_ctx) == VA_STATUS_SUCCESS);
+        unsetenv("BC250_FORCE_TIER");
+
+        bc250_context *t3_c = &drv_data->contexts[t3_ctx];
+        VABufferID t3_coded = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, t3_ctx, VAEncCodedBufferType, 320 * 192 * 3 / 2, 1, NULL, &t3_coded) == VA_STATUS_SUCCESS);
+
+        VAEncPictureParameterBufferH264 t3_pic;
+        memset(&t3_pic, 0, sizeof(t3_pic));
+        t3_pic.coded_buf = t3_coded;
+        t3_pic.pic_init_qp = 26;
+        t3_pic.pic_fields.bits.idr_pic_flag = 1;
+        VABufferID t3_pic_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, t3_ctx, VAEncPictureParameterBufferType,
+                                          sizeof(t3_pic), 1, &t3_pic, &t3_pic_buf) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaBeginPicture(&ctx, t3_ctx, crop_surfs[0]) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaRenderPicture(&ctx, t3_ctx, &t3_pic_buf, 1) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaEndPicture(&ctx, t3_ctx) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaSyncSurface(&ctx, crop_surfs[0]) == VA_STATUS_SUCCESS);
+
+        /* Second frame is P-frame under forced Tier 3 -> must skip GPU submit cleanly */
+        t3_pic.pic_fields.bits.idr_pic_flag = 0;
+        VABufferID t3_p_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, t3_ctx, VAEncPictureParameterBufferType,
+                                          sizeof(t3_pic), 1, &t3_pic, &t3_p_buf) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaBeginPicture(&ctx, t3_ctx, crop_surfs[0]) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaRenderPicture(&ctx, t3_ctx, &t3_p_buf, 1) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaEndPicture(&ctx, t3_ctx) == VA_STATUS_SUCCESS);
+        assert(h264_encoder_last_gpu_slot(t3_c->h264_enc) == -1);
+        assert(drv_data->surfaces[crop_surfs[0]].gpu_work_pending == 0);
+        assert(drv_data->surfaces[crop_surfs[0]].gpu_slot == -1);
+        assert(ctx.vtable->vaSyncSurface(&ctx, crop_surfs[0]) == VA_STATUS_SUCCESS);
+
+        void *mapped_t3 = NULL;
+        assert(ctx.vtable->vaMapBuffer(&ctx, t3_coded, &mapped_t3) == VA_STATUS_SUCCESS && mapped_t3);
+        assert(((const VACodedBufferSegment *)mapped_t3)->size > 0);
+        ctx.vtable->vaUnmapBuffer(&ctx, t3_coded);
+
+        ctx.vtable->vaDestroyBuffer(&ctx, t3_pic_buf);
+        ctx.vtable->vaDestroyBuffer(&ctx, t3_p_buf);
+        ctx.vtable->vaDestroyBuffer(&ctx, t3_coded);
+        ctx.vtable->vaDestroyContext(&ctx, t3_ctx);
+        ctx.vtable->vaDestroySurfaces(&ctx, crop_surfs, 2);
+
+        if (prev_backend) setenv("BC250_H264_BACKEND", saved_backend, 1);
+        else unsetenv("BC250_H264_BACKEND");
+
+        printf("[PASS] Packed SPS VUI propagation, cropped edge padding clamp, and Tier 3 SyncSurface slot tracking verified\n");
+    }
 
     /* Destroy HEVC parameter buffers and context */
     ctx.vtable->vaDestroyBuffer(&ctx, seq_buf_id);

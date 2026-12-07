@@ -1055,12 +1055,10 @@ static int derive_merge_candidates_n(int cuy_min, const hevc_encoder_t *enc,
     }
 
     /* 3. Candidate B0 (Above-Right): (cux + 1, cuy - 1) */
-    bool b0_has_inter = false;
     hevc_mv_t mv_b0 = {0, 0};
     if (hevc_cu_is_available(enc->width_ctu, enc->height_ctu, cux, cuy, cux + n, cuy - 1, cuy_min)) {
         uint32_t b0_idx = (uint32_t)(cuy - 1) * w_cu + (uint32_t)(cux + n);
         if (enc->cu_is_inter[b0_idx]) {
-            b0_has_inter = true;
             mv_b0.x = enc->mv_x_map[b0_idx];
             mv_b0.y = enc->mv_y_map[b0_idx];
             /* Pruning: B0 against B1 */
@@ -1071,12 +1069,10 @@ static int derive_merge_candidates_n(int cuy_min, const hevc_encoder_t *enc,
     }
 
     /* 4. Candidate A0 (Below-Left): (cux - 1, cuy + 1) */
-    bool a0_has_inter = false;
     hevc_mv_t mv_a0 = {0, 0};
     if (hevc_cu_is_available(enc->width_ctu, enc->height_ctu, cux, cuy, cux - 1, cuy + n, cuy_min)) {
         uint32_t a0_idx = (uint32_t)(cuy + n) * w_cu + (uint32_t)(cux - 1);
         if (enc->cu_is_inter[a0_idx]) {
-            a0_has_inter = true;
             mv_a0.x = enc->mv_x_map[a0_idx];
             mv_a0.y = enc->mv_y_map[a0_idx];
             /* Pruning: A0 against A1 */

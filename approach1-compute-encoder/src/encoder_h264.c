@@ -11,6 +11,7 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -3089,8 +3090,8 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
              * with it, each timeout costs one skipped frame. */
             encoder->resync_idr = true;
             {
-                static unsigned resync_logs = 0;
-                if (resync_logs++ < 20)
+                static atomic_uint resync_logs = 0;
+                if (atomic_fetch_add_explicit(&resync_logs, 1, memory_order_relaxed) < 20)
                     fprintf(stderr, "[bc250-h264] GPU sync failed on frame %u - forcing IDR to resync the reference\n",
                             encoder->frame_count);
             }

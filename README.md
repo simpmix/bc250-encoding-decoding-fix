@@ -158,7 +158,11 @@ To display real-time BC-250 encode latency, governor tiers, framerate, and bitra
 | `BC250_RINGFENCE_CUS_PER_SA` | `2` | CUs per shader array that `BC250_CU_REPORT`'s advice assumes. Changes the reported advice, nothing else. |
 | `BC250_QUEUE_PRIORITY` | *(unset)* | `low`/`medium`/`high`/`realtime` global queue priority. HIGH and REALTIME need `CAP_SYS_NICE` or Vulkan refuses the device outright - see `apply_gpu_ringfence.sh`. |
 | `BC250_GOVERNOR_DWELL_FRAMES` | `0` (`8` live) | Frames a tier must be held before the governor may enter the CPU ME offload. Bounds how often the per-frame work mix can change; `0` for offline transcode. |
-| `BC250_GPU_TIMEOUT_MS` | *(unset)* | Overrides the GPU fence-wait budget. Unset means 16 ms for a live streaming caller, infinite otherwise. |
+| `BC250_GPU_TIMEOUT_MS` | *(unset)* | Overrides the GPU fence-wait budget. Unset means 16 ms for a live streaming caller, 50 ms otherwise. |
+| `BC250_SYNC_SURFACE_TIMEOUT_MS` | `2000` (`15000` CPU) | Follow-up settle budget (ms) in `vaSyncSurface()` after an encoder fence timeout before returning `VA_STATUS_ERROR_TIMEDOUT`; `0` waits indefinitely. |
+| `BC250_NO_PAD` | `0` | Set to `1` to disable macroblock edge-replication padding (`pad_replicate_edges()`) on cropped surfaces (e.g. 1080 in 1088). |
+| `BC250_NO_EXPORT` | `0` | Set to `1` to disable DMA-BUF handle export when testing offline on software Vulkan (`lavapipe`/`llvmpipe`). |
+| `BC250_DUMP_BITSTREAM` | *(unset)* | Optional file path to append each encoded H.264 Annex-B frame for offline decoder vs reconstruction comparisons. |
 | `BC250_STATS_PATH` | `/dev/shm/bc250_stats` | Custom file path for real-time shared memory telemetry snapshot. |
 | `BC250_RC_JITTER_SMOOTHING` | `1` (live) | Enable (1) or disable (0) low-latency jitter smoothing filter and burst ceiling clamping. |
 | `BC250_ASYNC_COMPUTE` | `1` (auto) | Enable (`1`) or disable (`0`) dedicated Vulkan Async Compute Engine (ACE) hardware queue. |
@@ -220,4 +224,6 @@ sudo cmake --install build
 * **Special Thanks**:
   * **Mattia Tadini (@MTSistemi)** for authoring the complete bit-exact H.264 & HEVC decoders (`VAEntrypointVLD`), multi-slice HEVC, 16-bit Vulkan features, and distro packaging.
   * **Shalasere** for SPS crop research, Table 8-10 chroma QP mapping, and CABAC residual optimizations.
+  * **nglmercer** for `vaSyncSurface()` timeout recovery, `dynamic_governor_update_skipped()`, and the `SyncSurfaceTimeoutTest` regression suite.
+  * **loomen** for bit-exact ITU-T H.264 deblock filtering, SPS VUI colour propagation, MB edge-padding replication, and the `tools/drift-harness` bit-exact verifier.
   * **Community Testers**: `oblique99`, `Cosmos`, `land_and_air`, `VoidDave` (Issue #62 Bazzite portability testing), `Ansigo` (4K60 streaming & decode wavefront optimization testing).

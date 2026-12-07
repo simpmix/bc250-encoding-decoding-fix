@@ -593,6 +593,7 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
                 surf->format = format;
                 surf->ref_count = 1;
                 surf->is_exported = 1;
+                surf->gpu_slot = -1;
                 surfaces[allocated++] = i;
             }
         }

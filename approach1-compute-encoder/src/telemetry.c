@@ -1,4 +1,4 @@
-/* bc250-encoding-decoding-fix v0.5.6 - https://github.com/simpmix/bc250-encoding-decoding-fix */
+/* bc250-encoding-decoding-fix v0.5.7 - https://github.com/simpmix/bc250-encoding-decoding-fix */
 /*
  * Copyright (c) 2026 BC-250 Project Contributors
  * SPDX-License-Identifier: GPL-3.0-only
@@ -165,14 +165,14 @@ void bc250_telemetry_update(const bc250_telemetry_data_t *snapshot) {
 
     /* Copy ASCII summary into byte offset 0..255 */
     memset(g_shm_ptr->text_summary, 0, sizeof(g_shm_ptr->text_summary));
-    strncpy(g_shm_ptr->text_summary, summary_line, sizeof(g_shm_ptr->text_summary) - 1);
+    snprintf(g_shm_ptr->text_summary, sizeof(g_shm_ptr->text_summary), "%s", summary_line);
 
     /* Copy structured metrics */
     g_shm_ptr->magic = BC250_TELEMETRY_MAGIC;
     g_shm_ptr->version = BC250_TELEMETRY_VERSION;
     g_shm_ptr->struct_size = (uint32_t)sizeof(bc250_telemetry_data_t);
     g_shm_ptr->pid = snapshot->pid > 0 ? snapshot->pid : (uint32_t)getpid();
-    strncpy(g_shm_ptr->process_name, pname, sizeof(g_shm_ptr->process_name) - 1);
+    snprintf(g_shm_ptr->process_name, sizeof(g_shm_ptr->process_name), "%s", pname);
 
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
@@ -192,7 +192,7 @@ void bc250_telemetry_update(const bc250_telemetry_data_t *snapshot) {
     g_shm_ptr->double_buffered_slot = snapshot->double_buffered_slot;
 
     g_shm_ptr->current_tier = snapshot->current_tier;
-    strncpy(g_shm_ptr->tier_name, snapshot->tier_name, sizeof(g_shm_ptr->tier_name) - 1);
+    snprintf(g_shm_ptr->tier_name, sizeof(g_shm_ptr->tier_name), "%s", snapshot->tier_name);
     g_shm_ptr->total_frames = snapshot->total_frames;
     g_shm_ptr->tier0_frames = snapshot->tier0_frames;
     g_shm_ptr->tier1_frames = snapshot->tier1_frames;
