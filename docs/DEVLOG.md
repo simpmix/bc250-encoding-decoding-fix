@@ -4572,3 +4572,17 @@ store and that the resulting `VACodedBufferSegment.size` is larger than the
 caller request instead of zero. The test passes on BC-250 hardware, and the
 existing packed-SPS/cropped-edge/Tier-3 encode checks in the same suite remain
 green.
+
+Additional real FFmpeg validation on BC-250 hardware:
+
+- 60-frame 640x480 CBR `testsrc2` encodes tracked requested bitrate closely:
+  1 Mbps produced 302,663 bytes (~1.21 Mbps), 5 Mbps produced 1,253,209 bytes
+  (~5.01 Mbps), and 20 Mbps produced 5,000,040 bytes (~20.00 Mbps). All three
+  elementary streams decoded with zero FFmpeg decoder errors.
+- A 12-frame 320x180 noisy clip forced to `BC250_FORCE_QP=12` through the
+  compute/CABAC backend produced a non-empty 949,734-byte stream and decoded
+  with zero FFmpeg decoder errors. This directly exercises the failure shape
+  that previously produced an almost-empty file.
+
+No Sunshine/Moonlight or OBS validation was performed for this branch; that
+remains required before treating the change as fully real-client validated.
