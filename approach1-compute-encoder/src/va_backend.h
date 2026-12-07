@@ -90,6 +90,7 @@ struct bc250_surface {
     int decode_pending;
     VAStatus decode_status;
     int gpu_work_pending; /* 1 if GPU compute (encode/vpp) commands are pending on this surface */
+    int gpu_slot;         /* GPU double-buffer slot for pending work, or -1 */
 };
 
 struct bc250_config {

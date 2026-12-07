@@ -514,6 +514,7 @@ VAStatus bc250_CreateSurfaces(VADriverContextP ctx, int width, int height, int f
             surf->format = format;
             surf->ref_count = 1;
             surf->is_exported = 0;
+            surf->gpu_slot = -1;
 
             surfaces[allocated++] = i;
         }
@@ -1646,7 +1647,10 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
 
         const int rc = gpu_compute_video_proc(&data->gpu, &from->image, sr,
                                               &surf->image, dr);
-        if (rc == 0) surf->gpu_work_pending = 1;
+        if (rc == 0) {
+            surf->gpu_work_pending = 1;
+            surf->gpu_slot = gpu_compute_submitted_slot(&data->gpu);
+        }
         c->vpp_state.has_source = 0;
         DRIVER_UNLOCK(data);
         return rc == 0 ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_OPERATION_FAILED;
@@ -1695,6 +1699,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
         return st;
     }
 
+    int submitted_slot = -1;
     if ((c->h264_enc || c->hevc_enc) && VALID_ID(c->coded_buf_id, MAX_BUFFERS) && data->buffers[c->coded_buf_id].allocated) {
         bc250_buffer *coded_buf = &data->buffers[c->coded_buf_id];
         uint8_t *dest = ((uint8_t *)coded_buf->data) + sizeof(VACodedBufferSegment);
@@ -1721,6 +1726,8 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             h264_pending_frame_t just_submitted;
             bool submitted = (h264_encoder_submit_frame_ext(c->h264_enc, &data->gpu,
                                                             surf->image, surf->memory, &just_submitted) == 0);
+            if (submitted && just_submitted.gpu_submitted)
+                submitted_slot = just_submitted.gpu_slot;
 
             bc250_finish_pending_frame(data, c);
 
@@ -1742,10 +1749,12 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             written = h264_encoder_encode_frame_ext(c->h264_enc, &data->gpu, surf->image, surf->memory, dest, max_payload);
 
             DRIVER_LOCK(data);
+            submitted_slot = h264_encoder_last_gpu_slot(c->h264_enc);
             bc250_surface_unref(data, target_surf_id);
         } else if (c->hevc_enc) {
             /* Synchronous HEVC encode: drop DRIVER_LOCK with surface pinned */
             VASurfaceID target_surf_id = c->current_render_target;
+            uint32_t subs_before = data->gpu.frames_submitted;
             surf->ref_count++;
             DRIVER_UNLOCK(data);
 
@@ -1753,6 +1762,8 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             written = hevc_encoder_encode_frame(c->hevc_enc, &data->gpu, surf->image, surf->memory, dest, max_payload);
 
             DRIVER_LOCK(data);
+            if (data->gpu.frames_submitted != subs_before)
+                submitted_slot = gpu_compute_submitted_slot(&data->gpu);
             bc250_surface_unref(data, target_surf_id);
         }
 
@@ -1776,21 +1787,25 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
         if (surf->is_exported) {
             gpu_compute_wait_for_image_ready(&data->gpu, surf->memory);
         }
-        gpu_compute_begin_picture(&data->gpu, surf->image);
-        gpu_compute_dispatch_encode(&data->gpu, surf->image, c->width, c->height, 26, 0, 1);
-        gpu_compute_end_picture(&data->gpu);
+        if (gpu_compute_begin_picture(&data->gpu, surf->image) == 0) {
+            gpu_compute_dispatch_encode(&data->gpu, surf->image, c->width, c->height, 26, 0, 1);
+            if (gpu_compute_end_picture(&data->gpu) == 0)
+                submitted_slot = gpu_compute_submitted_slot(&data->gpu);
+        }
     }
 
-    /* gpu_compute_dispatch_encode() (called above, either directly or via
-     * h264_encoder_encode_frame()/hevc_encoder_encode_frame()) always
-     * transitions the render target's image layout to VK_IMAGE_LAYOUT_GENERAL.
-     * It receives gpu_image_t by value, so that transition only affects its
-     * local copy -- surf here is a real pointer into data->surfaces[], so we
-     * persist the real post-encode layout onto the surface's stored image
-     * state ourselves. */
+    /* gpu_compute_dispatch_encode() transitions the render target's image
+     * layout to VK_IMAGE_LAYOUT_GENERAL on a local by-value copy; persist
+     * that and the exact submitted slot only when GPU work actually queued. */
     if (VALID_ID(c->current_render_target, MAX_SURFACES) && data->surfaces[c->current_render_target].allocated) {
-        data->surfaces[c->current_render_target].image.current_layout = VK_IMAGE_LAYOUT_GENERAL;
-        data->surfaces[c->current_render_target].gpu_work_pending = 1;
+        if (submitted_slot >= 0) {
+            data->surfaces[c->current_render_target].image.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+            data->surfaces[c->current_render_target].gpu_work_pending = 1;
+            data->surfaces[c->current_render_target].gpu_slot = submitted_slot;
+        } else {
+            data->surfaces[c->current_render_target].gpu_work_pending = 0;
+            data->surfaces[c->current_render_target].gpu_slot = -1;
+        }
     }
 
     DRIVER_UNLOCK(data);
@@ -1801,7 +1816,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
  * budget ran out. Long enough for any real contention spike (a heavily loaded
  * GPU is tens of ms late, not seconds), short enough that a hung GPU is still
  * reported. BC250_SYNC_SURFACE_TIMEOUT_MS overrides it; 0 means unbounded. */
-static uint64_t sync_surface_settle_ns(void) {
+static uint64_t sync_surface_settle_ns(const gpu_context_t *gpu) {
     const char *e = getenv("BC250_SYNC_SURFACE_TIMEOUT_MS");
     if (e && *e) {
         char *end = NULL;
@@ -1815,6 +1830,10 @@ static uint64_t sync_surface_settle_ns(void) {
             if (ms == 0) return UINT64_MAX;
         }
     }
+    /* Software Vulkan (e.g. llvmpipe in CI) can take several seconds for cold
+     * 1080p IDR JIT compilation and deblocking, unlike BC-250 GPU hardware. */
+    if (gpu && gpu->dev_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        return 15000ULL * 1000000ULL;
     return 2000ULL * 1000000ULL;
 }
 
@@ -1838,8 +1857,10 @@ VAStatus bc250_SyncSurface(VADriverContextP ctx, VASurfaceID render_target) {
     const VAStatus decoded = data->surfaces[render_target].decode_status;
     int slot = -1;
     if (data->surfaces[render_target].gpu_work_pending) {
-        slot = gpu_compute_submitted_slot(&data->gpu);
+        slot = data->surfaces[render_target].gpu_slot;
+        if (slot < 0) slot = gpu_compute_submitted_slot(&data->gpu);
         data->surfaces[render_target].gpu_work_pending = 0;
+        data->surfaces[render_target].gpu_slot = -1;
     }
     DRIVER_UNLOCK(data);
 
@@ -1859,7 +1880,7 @@ VAStatus bc250_SyncSurface(VADriverContextP ctx, VASurfaceID render_target) {
              * "Input/output error". The extra wait is still bounded, so a
              * GPU that really hangs is reported instead of blocking forever. */
             static atomic_int settle_log_count = 0;
-            sync_res = gpu_compute_settle_slot(&data->gpu, slot, sync_surface_settle_ns());
+            sync_res = gpu_compute_settle_slot(&data->gpu, slot, sync_surface_settle_ns(&data->gpu));
             int nlog = atomic_fetch_add_explicit(&settle_log_count, 1, memory_order_relaxed);
             if (nlog < 5 || ((nlog + 1) % 300 == 0)) {
                 fprintf(stderr, "[bc250] vaSyncSurface: GPU fence late, waited for the surface to be released (%s)\n",
