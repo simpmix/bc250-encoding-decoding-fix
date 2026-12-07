@@ -148,9 +148,11 @@ To display real-time BC-250 encode latency, governor tiers, framerate, and bitra
 | `BC250_X264_CRF` | `23` | Target Constant Rate Factor for x264 ICQ/CRF encodes (~5.0 Mbps at 1080p). Lower = higher quality/bitrate. |
 | `BC250_X264_PRESET` | *(auto)* | Override x264 preset (`veryfast`, `superfast`, `ultrafast`). |
 | `BC250_X264_THREADS` | `4` (live) / auto | Max worker threads for x264. Defaults to 4 for live streams (Sunshine, Steam Link, WiVRn). |
+| `BC250_H264_X264_FALLBACK` | `1` | In compute/hybrid H.264 mode, permanently fall back to x264 if QP stays saturated at 51 while real coded bits persistently exceed the target. Set `0` or use `BC250_H264_BACKEND=gpu` to disable. |
 | `BC250_FAST_MODE` | `1` | Restricts GPU compute overhead to <3–5%, preventing GPU starvation in heavy 3D games. |
 | `BC250_SLICES_PER_FRAME` | `4` | Number of slices per H.264 frame. Use `2` for multi-stream VR to prevent CPU thread congestion. |
-| `BC250_HEVC_SLICES` | `4` | Number of concurrent slices for HEVC encode (1..16). Yields 111+ fps at default 4. |
+| `BC250_HEVC_SLICES` | `4` | Number of concurrent slices for HEVC encode when wavefront mode is disabled (1..16). |
+| `BC250_HEVC_THREADS` | `4` | HEVC entropy worker threads. The default is capped at 4 because it measured faster and lower-CPU than one worker per logical CPU at 1080p; override for other resolutions. |
 | `OMP_WAIT_POLICY` | `PASSIVE` | Critical: enforces passive wait in `libgomp`, cutting CPU usage from 1300% to ~350%. |
 | `GOMP_SPINCOUNT` | `0` | Disables CPU busy-wait spin loops in worker threads. |
 | `BC250_USE_CABAC` | `1` (Main/High) | Toggles CABAC (10–13% smaller bitrate) vs CAVLC for H.264 encode. |

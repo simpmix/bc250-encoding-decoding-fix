@@ -745,6 +745,16 @@ hevc_encoder_t *hevc_encoder_create_depth(bc250_gpu_context_t *gpu_ctx,
         int n = e && *e ? atoi(e) : (int)sysconf(_SC_NPROCESSORS_ONLN);
         if (n < 1) n = 1;
         if (n > WORKER_POOL_MAX_THREADS) n = WORKER_POOL_MAX_THREADS;
+        if (!e || !*e) {
+            /* Measured on the BC-250's 12-thread Zen 2 APU at 1080p60:
+             * four wavefront workers are consistently faster and use less
+             * total CPU than one worker per logical processor. The row
+             * dependency chain leaves little useful parallelism beyond that,
+             * while extra workers add wake/dispatch churn. Keep the explicit
+             * BC250_HEVC_THREADS/BC250_MAX_CPU_THREADS override untouched for
+             * larger resolutions or future measurements. */
+            if (n > 4) n = 4;
+        }
         enc->threads = n;
     }
     /* With the wavefront the rows run in parallel without cutting the
