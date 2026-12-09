@@ -572,8 +572,13 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
                 bc250_surface *surf = &data->surfaces[i];
                 memset(surf, 0, sizeof(*surf));
                 int fd = (int)ext_bufs->buffers[allocated];
-                if (ext_bufs->num_planes != 2 || ext_bufs->offsets[0] != 0 ||
-                    ext_bufs->pitches[0] == 0 || ext_bufs->pitches[1] == 0) {
+                uint32_t bytes_per_sample = (gpu_format == GPU_IMAGE_P010) ? 2u : 1u;
+                uint32_t min_pitch = (uint32_t)width * bytes_per_sample;
+                uint32_t expected_fourcc = (gpu_format == GPU_IMAGE_P010) ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+                if (fd < 0 || ext_bufs->width != width || ext_bufs->height != height ||
+                    ext_bufs->pixel_format != expected_fourcc || ext_bufs->data_size == 0 ||
+                    ext_bufs->num_planes != 2 || ext_bufs->offsets[0] != 0 ||
+                    ext_bufs->pitches[0] < min_pitch || ext_bufs->pitches[1] < min_pitch) {
                     break;
                 }
 

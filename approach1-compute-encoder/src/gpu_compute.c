@@ -1327,6 +1327,7 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
     if (have_memory_fd && have_dma_buf &&
         !(no_export && (strcmp(no_export, "1") == 0 || strcmp(no_export, "true") == 0))) {
         ctx->get_memory_fd_khr = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(ctx->device, "vkGetMemoryFdKHR");
+        ctx->get_memory_fd_properties_khr = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(ctx->device, "vkGetMemoryFdPropertiesKHR");
     }
 
     ctx->have_external_semaphore_fd = have_semaphore_fd;
@@ -2228,6 +2229,23 @@ int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
 
     uint32_t mem_bits = y_req.memoryTypeBits & uv_req.memoryTypeBits;
     if (mem_bits == 0) mem_bits = y_req.memoryTypeBits | uv_req.memoryTypeBits;
+    if (ctx->get_memory_fd_properties_khr) {
+        VkMemoryFdPropertiesKHR fd_props = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR
+        };
+        if (ctx->get_memory_fd_properties_khr(ctx->device,
+                                       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                       dma_buf_fd, &fd_props) == VK_SUCCESS) {
+            mem_bits &= fd_props.memoryTypeBits;
+        }
+    }
+    if (mem_bits == 0) {
+        vkDestroyImage(ctx->device, image->y_plane, NULL);
+        vkDestroyImage(ctx->device, image->uv_plane, NULL);
+        image->y_plane = VK_NULL_HANDLE;
+        image->uv_plane = VK_NULL_HANDLE;
+        return -1;
+    }
 
     int dup_fd = dup(dma_buf_fd);
     if (dup_fd < 0) {

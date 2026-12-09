@@ -308,6 +308,7 @@ typedef struct bc250_gpu_context {
      * creation via vkGetDeviceProcAddr() - see gpu_compute_export_nv12_dmabuf().
      * NULL if the device extension wasn't available (callers must check). */
     PFN_vkGetMemoryFdKHR get_memory_fd_khr;
+    PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_properties_khr;
 
     /* VK_KHR_external_semaphore_fd's vkImportSemaphoreFdKHR, resolved once at
      * device creation the same way as get_memory_fd_khr above. Lets this

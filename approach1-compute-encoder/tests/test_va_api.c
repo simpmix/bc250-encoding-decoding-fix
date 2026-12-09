@@ -7,6 +7,7 @@
 #include <string.h>
 #include <assert.h>
 #include <pthread.h>
+#include <unistd.h>
 #include "va_backend.h"
 #include "bitstream.h"
 
@@ -308,6 +309,122 @@ int main(void) {
     assert(pixel_mismatches == 0 && "Pixel data mismatch in PutImage/GetImage round-trip!");
     ctx.vtable->vaUnmapBuffer(&ctx, image2.buf);
     printf("[PASS] Image transfer bit-exact round-trip verified (0 pixel mismatches across 3.1M pixels)\n");
+
+    /* 8b. DMA-BUF export/re-import pixel round-trip. This exercises the
+     * experimental zero-copy path with the strict layout this driver can
+     * honestly support: its own exported linear two-plane NV12 memory. */
+    setenv("BC250_ENABLE_DMABUF_IMPORT", "1", 1);
+    VADRMPRIMESurfaceDescriptor prime_desc;
+    memset(&prime_desc, 0, sizeof(prime_desc));
+    status = ctx.vtable->vaExportSurfaceHandle(&ctx, surfaces[0],
+                                               VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                               0, &prime_desc);
+    assert(status == VA_STATUS_SUCCESS);
+    assert(prime_desc.num_objects == 1);
+    assert(prime_desc.num_layers == 1);
+    assert(prime_desc.layers[0].num_planes == 2);
+
+    uintptr_t import_fd = (uintptr_t)prime_desc.objects[0].fd;
+    VASurfaceAttribExternalBuffers extbuf;
+    memset(&extbuf, 0, sizeof(extbuf));
+    extbuf.pixel_format = VA_FOURCC_NV12;
+    extbuf.width = prime_desc.width;
+    extbuf.height = prime_desc.height;
+    extbuf.data_size = prime_desc.objects[0].size;
+    extbuf.num_planes = 2;
+    extbuf.pitches[0] = prime_desc.layers[0].pitch[0];
+    extbuf.pitches[1] = prime_desc.layers[0].pitch[1];
+    extbuf.offsets[0] = prime_desc.layers[0].offset[0];
+    extbuf.offsets[1] = prime_desc.layers[0].offset[1];
+    extbuf.buffers = &import_fd;
+    extbuf.num_buffers = 1;
+
+    VASurfaceAttrib import_attribs[2];
+    memset(import_attribs, 0, sizeof(import_attribs));
+    import_attribs[0].type = VASurfaceAttribMemoryType;
+    import_attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    import_attribs[0].value.type = VAGenericValueTypeInteger;
+    import_attribs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
+    import_attribs[1].type = VASurfaceAttribExternalBufferDescriptor;
+    import_attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    import_attribs[1].value.type = VAGenericValueTypePointer;
+    import_attribs[1].value.value.p = &extbuf;
+
+    VASurfaceID imported_surface = VA_INVALID_ID;
+    status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 1920, 1080,
+                                           &imported_surface, 1, import_attribs, 2);
+    assert(status == VA_STATUS_SUCCESS);
+
+    status = ctx.vtable->vaGetImage(&ctx, imported_surface, 0, 0, 1920, 1080, image2.image_id);
+    assert(status == VA_STATUS_SUCCESS);
+    status = ctx.vtable->vaMapBuffer(&ctx, image2.buf, &img2_ptr);
+    assert(status == VA_STATUS_SUCCESS && img2_ptr != NULL);
+    y2 = (const uint8_t *)img2_ptr + image2.offsets[0];
+    uv2 = (const uint8_t *)img2_ptr + image2.offsets[1];
+    pixel_mismatches = 0;
+    for (int r = 0; r < 1080; r++) {
+        for (int c = 0; c < 1920; c++) {
+            if (y2[r * image2.pitches[0] + c] != (uint8_t)((r * 3 + c * 5) & 0xFF)) pixel_mismatches++;
+        }
+    }
+    for (int r = 0; r < 540; r++) {
+        for (int c = 0; c < 1920; c++) {
+            if (uv2[r * image2.pitches[1] + c] != (uint8_t)((r * 7 + c * 11) & 0xFF)) pixel_mismatches++;
+        }
+    }
+    ctx.vtable->vaUnmapBuffer(&ctx, image2.buf);
+    assert(pixel_mismatches == 0 && "DMA-BUF re-import pixel mismatch");
+    ctx.vtable->vaDestroySurfaces(&ctx, &imported_surface, 1);
+
+    /* The same fd with a foreign/incompatible layout must fail cleanly. */
+    uint32_t good_y_pitch = extbuf.pitches[0];
+    uint32_t good_uv_offset = extbuf.offsets[1];
+    uint32_t good_data_size = extbuf.data_size;
+    VASurfaceID bad_surface = VA_INVALID_ID;
+
+#define EXPECT_DMABUF_IMPORT_REJECTED() \
+    do { \
+        status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 1920, 1080, \
+                                               &bad_surface, 1, import_attribs, 2); \
+        assert(status == VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE); \
+    } while (0)
+
+    extbuf.pitches[0] = good_y_pitch + 16;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.pitches[0] = 0;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.pitches[0] = good_y_pitch;
+
+    extbuf.offsets[1] = good_uv_offset + 64;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.offsets[1] = good_uv_offset;
+
+    extbuf.num_planes = 1;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.num_planes = 2;
+
+    extbuf.offsets[0] = 64;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.offsets[0] = 0;
+
+    extbuf.data_size = 16;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.data_size = good_data_size;
+
+    extbuf.width = 1280;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.width = 1920;
+
+    extbuf.pixel_format = VA_FOURCC_I420;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.pixel_format = VA_FOURCC_NV12;
+
+#undef EXPECT_DMABUF_IMPORT_REJECTED
+
+    close(prime_desc.objects[0].fd);
+    unsetenv("BC250_ENABLE_DMABUF_IMPORT");
+    printf("[PASS] DMA-BUF export/re-import zero-copy pixel round-trip verified\n");
+    printf("[PASS] DMA-BUF incompatible pitch/offset rejection verified\n");
 
     /* 9. Derive Image test */
     VAImage derived_img;
