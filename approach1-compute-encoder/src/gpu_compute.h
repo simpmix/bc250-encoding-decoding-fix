@@ -28,15 +28,20 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     /* Tracks the real current VkImageLayout of both planes (they are always
-     * transitioned together). Starts at VK_IMAGE_LAYOUT_PREINITIALIZED to match
-     * the images' real initialLayout (VA-API uploads pixels via host-mapped
-     * memory before the GPU ever touches them) and becomes
-     * VK_IMAGE_LAYOUT_GENERAL after the first compute dispatch, where it stays
-     * forever since nothing transitions the image back out of GENERAL. */
+     * transitioned together). Locally-created images start at
+     * VK_IMAGE_LAYOUT_PREINITIALIZED because VA-API uploads pixels through
+     * host-mapped memory before the GPU touches them; explicit DRM-modifier
+     * imports start at VK_IMAGE_LAYOUT_UNDEFINED because their contents are
+     * already present in the foreign dma-buf. Either way the first compute
+     * dispatch moves them to VK_IMAGE_LAYOUT_GENERAL, where they stay since
+     * nothing transitions the image back out of GENERAL. */
     VkImageLayout current_layout;
     /* GPU_IMAGE_NV12 or GPU_IMAGE_P010: what the two planes hold, which
      * the dma-buf export has to report and the uploads have to match. */
     int format;
+    uint64_t y_bind_offset;
+    uint64_t uv_bind_offset;
+    bool uses_drm_format_modifier;
 } gpu_image_t;
 
 typedef struct {
@@ -49,14 +54,14 @@ typedef struct {
  * gpu_image_t/gpu_memory_t pair - i.e. exactly the addressing that
  * gpu_compute_upload_nv12()/gpu_compute_download_nv12() already use
  * internally (vkGetImageSubresourceLayout() for each plane's real row
- * pitch/offset, plus the real inter-plane bind offset from
- * vkGetImageMemoryRequirements()+alignment). Linear-tiled Vulkan images can
- * have row padding and inter-plane alignment gaps that a naive
- * tightly-packed width/height formula does not account for - any caller
- * that needs to describe this image's memory layout to something outside
- * this file (e.g. a VAImage's pitches/offsets/data_size handed to libva)
- * must use these real values, not a naive formula, whenever that
- * description will be used to address this same memory directly. */
+ * pitch/subresource offset, plus the bind offsets recorded at image creation
+ * or import). Linear-tiled Vulkan images can have row padding and
+ * inter-plane alignment gaps that a naive tightly-packed width/height
+ * formula does not account for - any caller that needs to describe this
+ * image's memory layout to something outside this file (e.g. a VAImage's
+ * pitches/offsets/data_size handed to libva) must use these real values, not
+ * a naive formula, whenever that description will be used to address this
+ * same memory directly. */
 typedef struct {
     uint32_t y_pitch;
     uint64_t y_offset;
@@ -309,6 +314,7 @@ typedef struct bc250_gpu_context {
      * NULL if the device extension wasn't available (callers must check). */
     PFN_vkGetMemoryFdKHR get_memory_fd_khr;
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_properties_khr;
+    bool have_drm_format_modifier;
 
     /* VK_KHR_external_semaphore_fd's vkImportSemaphoreFdKHR, resolved once at
      * device creation the same way as get_memory_fd_khr above. Lets this
@@ -481,8 +487,12 @@ int gpu_compute_download_nv12(gpu_context_t *ctx, gpu_image_t *image, gpu_memory
  * will not close the file descriptor"). Returns 0 on success. */
 int gpu_compute_export_nv12_dmabuf(gpu_context_t *ctx, gpu_memory_t memory, int *out_fd);
 
-/* Imports an external DMA-BUF memory fd into a Vulkan image (zero-copy hardware ingestion).
- * Returns 0 on success, or -1 if the device cannot import the descriptor or format. */
+/* Imports an external linear DMA-BUF memory fd into Vulkan images (zero-copy
+ * hardware ingestion). Prefer VK_EXT_image_drm_format_modifier explicit
+ * linear layouts when available so foreign UV offsets are represented exactly,
+ * and fall back to strict legacy linear images only when they match the
+ * driver-selected bind layout. Returns 0 on success, or -1 if the device
+ * cannot import the descriptor/layout/format. */
 int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
                                     int dma_buf_fd,
                                     int width, int height, int format,

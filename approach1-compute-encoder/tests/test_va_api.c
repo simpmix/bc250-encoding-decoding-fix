@@ -419,7 +419,205 @@ int main(void) {
     EXPECT_DMABUF_IMPORT_REJECTED();
     extbuf.pixel_format = VA_FOURCC_NV12;
 
+    extbuf.flags = VA_SURFACE_EXTBUF_DESC_ENABLE_TILING;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.flags = 0;
+
 #undef EXPECT_DMABUF_IMPORT_REJECTED
+
+    /* A DMA-BUF whose UV plane is separated by a different amount of padding
+     * must use the explicit DRM-modifier path. Strict legacy linear import
+     * cannot represent this layout even though every row pitch is valid. */
+    VASurfaceID tall_surface = VA_INVALID_ID;
+    status = ctx.vtable->vaCreateSurfaces(&ctx, 1920, 1088, VA_RT_FORMAT_YUV420, 1, &tall_surface);
+    assert(status == VA_STATUS_SUCCESS);
+    VAImage tall_img;
+    status = ctx.vtable->vaCreateImage(&ctx, &fmt, 1920, 1088, &tall_img);
+    assert(status == VA_STATUS_SUCCESS);
+    void *tall_ptr = NULL;
+    status = ctx.vtable->vaMapBuffer(&ctx, tall_img.buf, &tall_ptr);
+    assert(status == VA_STATUS_SUCCESS && tall_ptr != NULL);
+    uint8_t *ty = (uint8_t *)tall_ptr + tall_img.offsets[0];
+    uint8_t *tuv = (uint8_t *)tall_ptr + tall_img.offsets[1];
+    for (int r = 0; r < 1088; r++) {
+        for (int c = 0; c < 1920; c++) ty[r * tall_img.pitches[0] + c] = (uint8_t)((r * 3 + c * 5) & 0xFF);
+    }
+    for (int r = 0; r < 544; r++) {
+        for (int c = 0; c < 1920; c++) tuv[r * tall_img.pitches[1] + c] = (uint8_t)((r * 7 + c * 11) & 0xFF);
+    }
+    ctx.vtable->vaUnmapBuffer(&ctx, tall_img.buf);
+    status = ctx.vtable->vaPutImage(&ctx, tall_surface, tall_img.image_id, 0, 0, 1920, 1088, 0, 0, 1920, 1088);
+    assert(status == VA_STATUS_SUCCESS);
+
+    VADRMPRIMESurfaceDescriptor foreign_desc;
+    memset(&foreign_desc, 0, sizeof(foreign_desc));
+    status = ctx.vtable->vaExportSurfaceHandle(&ctx, tall_surface,
+                                               VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                               0, &foreign_desc);
+    assert(status == VA_STATUS_SUCCESS);
+    import_fd = (uintptr_t)foreign_desc.objects[0].fd;
+    extbuf.width = 1920;
+    extbuf.height = 1080;
+    extbuf.data_size = foreign_desc.objects[0].size;
+    extbuf.num_planes = 2;
+    extbuf.pitches[0] = foreign_desc.layers[0].pitch[0];
+    extbuf.pitches[1] = foreign_desc.layers[0].pitch[1];
+    extbuf.offsets[0] = foreign_desc.layers[0].offset[0];
+    extbuf.offsets[1] = foreign_desc.layers[0].offset[1];
+    extbuf.buffers = &import_fd;
+    extbuf.num_buffers = 1;
+    extbuf.pixel_format = VA_FOURCC_NV12;
+
+    VASurfaceID foreign_surface = VA_INVALID_ID;
+    status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 1920, 1080,
+                                           &foreign_surface, 1, import_attribs, 2);
+    assert(status == VA_STATUS_SUCCESS);
+    bc250_driver_data *dmabuf_drv = (bc250_driver_data *)ctx.pDriverData;
+    assert(dmabuf_drv->surfaces[foreign_surface].image.uses_drm_format_modifier);
+
+    status = ctx.vtable->vaGetImage(&ctx, foreign_surface, 0, 0, 1920, 1080, image2.image_id);
+    assert(status == VA_STATUS_SUCCESS);
+    status = ctx.vtable->vaMapBuffer(&ctx, image2.buf, &img2_ptr);
+    assert(status == VA_STATUS_SUCCESS && img2_ptr != NULL);
+    y2 = (const uint8_t *)img2_ptr + image2.offsets[0];
+    uv2 = (const uint8_t *)img2_ptr + image2.offsets[1];
+    pixel_mismatches = 0;
+    for (int r = 0; r < 1080; r++) {
+        for (int c = 0; c < 1920; c++) {
+            if (y2[r * image2.pitches[0] + c] != (uint8_t)((r * 3 + c * 5) & 0xFF)) pixel_mismatches++;
+        }
+    }
+    for (int r = 0; r < 540; r++) {
+        for (int c = 0; c < 1920; c++) {
+            if (uv2[r * image2.pitches[1] + c] != (uint8_t)((r * 7 + c * 11) & 0xFF)) pixel_mismatches++;
+        }
+    }
+    ctx.vtable->vaUnmapBuffer(&ctx, image2.buf);
+    assert(pixel_mismatches == 0 && "foreign DMA-BUF layout pixel mismatch");
+
+    VASurfaceID vpp_dst = VA_INVALID_ID;
+    status = ctx.vtable->vaCreateSurfaces(&ctx, 1920, 1080, VA_RT_FORMAT_YUV420, 1, &vpp_dst);
+    assert(status == VA_STATUS_SUCCESS);
+    int src_rect[4] = { 0, 0, 1920, 1080 };
+    int dst_rect[4] = { 0, 0, 1920, 1080 };
+    assert(gpu_compute_video_proc(&dmabuf_drv->gpu,
+                                  &dmabuf_drv->surfaces[foreign_surface].image, src_rect,
+                                  &dmabuf_drv->surfaces[vpp_dst].image, dst_rect) == 0);
+    status = ctx.vtable->vaGetImage(&ctx, vpp_dst, 0, 0, 1920, 1080, image2.image_id);
+    assert(status == VA_STATUS_SUCCESS);
+    status = ctx.vtable->vaMapBuffer(&ctx, image2.buf, &img2_ptr);
+    assert(status == VA_STATUS_SUCCESS && img2_ptr != NULL);
+    y2 = (const uint8_t *)img2_ptr + image2.offsets[0];
+    uv2 = (const uint8_t *)img2_ptr + image2.offsets[1];
+    pixel_mismatches = 0;
+    for (int r = 0; r < 1080; r++) {
+        for (int c = 0; c < 1920; c++) {
+            if (y2[r * image2.pitches[0] + c] != (uint8_t)((r * 3 + c * 5) & 0xFF)) pixel_mismatches++;
+        }
+    }
+    for (int r = 0; r < 540; r++) {
+        for (int c = 0; c < 1920; c++) {
+            if (uv2[r * image2.pitches[1] + c] != (uint8_t)((r * 7 + c * 11) & 0xFF)) pixel_mismatches++;
+        }
+    }
+    ctx.vtable->vaUnmapBuffer(&ctx, image2.buf);
+    assert(pixel_mismatches == 0 && "GPU copy from foreign DMA-BUF pixel mismatch");
+
+    ctx.vtable->vaDestroySurfaces(&ctx, &vpp_dst, 1);
+    ctx.vtable->vaDestroySurfaces(&ctx, &foreign_surface, 1);
+    ctx.vtable->vaDestroyImage(&ctx, tall_img.image_id);
+    ctx.vtable->vaDestroySurfaces(&ctx, &tall_surface, 1);
+    close(foreign_desc.objects[0].fd);
+    printf("[PASS] DMA-BUF explicit foreign UV-offset layout and GPU read verified\n");
+
+    /* Same foreign-layout import through the sixteen-bit P010 plane formats. */
+    VASurfaceID tall10 = VA_INVALID_ID;
+    status = ctx.vtable->vaCreateSurfaces(&ctx, 64, 72, VA_RT_FORMAT_YUV420_10, 1, &tall10);
+    assert(status == VA_STATUS_SUCCESS);
+    VAImageFormat fmt10 = { .fourcc = VA_FOURCC_P010, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 24 };
+    VAImage tall10_img;
+    status = ctx.vtable->vaCreateImage(&ctx, &fmt10, 64, 72, &tall10_img);
+    assert(status == VA_STATUS_SUCCESS);
+    void *p10_ptr = NULL;
+    status = ctx.vtable->vaMapBuffer(&ctx, tall10_img.buf, &p10_ptr);
+    assert(status == VA_STATUS_SUCCESS && p10_ptr != NULL);
+    for (int r = 0; r < 72; r++) {
+        uint16_t *row = (uint16_t *)((uint8_t *)p10_ptr + tall10_img.offsets[0] + r * tall10_img.pitches[0]);
+        for (int c = 0; c < 64; c++) row[c] = (uint16_t)(0x8000 | ((r * 3 + c * 5) & 0xFF));
+    }
+    for (int r = 0; r < 36; r++) {
+        uint16_t *row = (uint16_t *)((uint8_t *)p10_ptr + tall10_img.offsets[1] + r * tall10_img.pitches[1]);
+        for (int c = 0; c < 64; c++) row[c] = (uint16_t)(0x8000 | ((r * 7 + c * 11) & 0xFF));
+    }
+    ctx.vtable->vaUnmapBuffer(&ctx, tall10_img.buf);
+    status = ctx.vtable->vaPutImage(&ctx, tall10, tall10_img.image_id, 0, 0, 64, 72, 0, 0, 64, 72);
+    assert(status == VA_STATUS_SUCCESS);
+
+    VADRMPRIMESurfaceDescriptor p10_desc;
+    memset(&p10_desc, 0, sizeof(p10_desc));
+    status = ctx.vtable->vaExportSurfaceHandle(&ctx, tall10,
+                                               VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                               0, &p10_desc);
+    assert(status == VA_STATUS_SUCCESS);
+    import_fd = (uintptr_t)p10_desc.objects[0].fd;
+    extbuf.width = 64;
+    extbuf.height = 64;
+    extbuf.data_size = p10_desc.objects[0].size;
+    extbuf.num_planes = 2;
+    extbuf.pitches[0] = p10_desc.layers[0].pitch[0];
+    extbuf.pitches[1] = p10_desc.layers[0].pitch[1];
+    extbuf.offsets[0] = p10_desc.layers[0].offset[0];
+    extbuf.offsets[1] = p10_desc.layers[0].offset[1];
+    extbuf.buffers = &import_fd;
+    extbuf.num_buffers = 1;
+    extbuf.pixel_format = VA_FOURCC_P010;
+
+    VASurfaceID foreign10 = VA_INVALID_ID;
+    status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420_10, 64, 64,
+                                           &foreign10, 1, import_attribs, 2);
+    assert(status == VA_STATUS_SUCCESS);
+    assert(dmabuf_drv->surfaces[foreign10].image.uses_drm_format_modifier);
+
+    VASurfaceID p10_dst = VA_INVALID_ID;
+    status = ctx.vtable->vaCreateSurfaces(&ctx, 64, 64, VA_RT_FORMAT_YUV420_10, 1, &p10_dst);
+    assert(status == VA_STATUS_SUCCESS);
+    int p10_src_rect[4] = { 0, 0, 64, 64 };
+    int p10_dst_rect[4] = { 0, 0, 64, 64 };
+    assert(gpu_compute_video_proc(&dmabuf_drv->gpu,
+                                  &dmabuf_drv->surfaces[foreign10].image, p10_src_rect,
+                                  &dmabuf_drv->surfaces[p10_dst].image, p10_dst_rect) == 0);
+
+    VAImage out10_img;
+    status = ctx.vtable->vaCreateImage(&ctx, &fmt10, 64, 64, &out10_img);
+    assert(status == VA_STATUS_SUCCESS);
+    status = ctx.vtable->vaGetImage(&ctx, p10_dst, 0, 0, 64, 64, out10_img.image_id);
+    assert(status == VA_STATUS_SUCCESS);
+    void *out10_ptr = NULL;
+    status = ctx.vtable->vaMapBuffer(&ctx, out10_img.buf, &out10_ptr);
+    assert(status == VA_STATUS_SUCCESS && out10_ptr != NULL);
+    pixel_mismatches = 0;
+    for (int r = 0; r < 64; r++) {
+        uint16_t *row = (uint16_t *)((uint8_t *)out10_ptr + out10_img.offsets[0] + r * out10_img.pitches[0]);
+        for (int c = 0; c < 64; c++) {
+            if (row[c] != (uint16_t)(0x8000 | ((r * 3 + c * 5) & 0xFF))) pixel_mismatches++;
+        }
+    }
+    for (int r = 0; r < 32; r++) {
+        uint16_t *row = (uint16_t *)((uint8_t *)out10_ptr + out10_img.offsets[1] + r * out10_img.pitches[1]);
+        for (int c = 0; c < 64; c++) {
+            if (row[c] != (uint16_t)(0x8000 | ((r * 7 + c * 11) & 0xFF))) pixel_mismatches++;
+        }
+    }
+    ctx.vtable->vaUnmapBuffer(&ctx, out10_img.buf);
+    assert(pixel_mismatches == 0 && "P010 foreign DMA-BUF GPU copy pixel mismatch");
+
+    ctx.vtable->vaDestroyImage(&ctx, out10_img.image_id);
+    ctx.vtable->vaDestroySurfaces(&ctx, &p10_dst, 1);
+    ctx.vtable->vaDestroySurfaces(&ctx, &foreign10, 1);
+    ctx.vtable->vaDestroyImage(&ctx, tall10_img.image_id);
+    ctx.vtable->vaDestroySurfaces(&ctx, &tall10, 1);
+    close(p10_desc.objects[0].fd);
+    printf("[PASS] DMA-BUF explicit foreign UV-offset P010 layout and GPU read verified\n");
 
     close(prime_desc.objects[0].fd);
     unsetenv("BC250_ENABLE_DMABUF_IMPORT");

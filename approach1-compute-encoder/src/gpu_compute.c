@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <linux/dma-buf.h>
+#include <drm_fourcc.h>
 
 #if defined(__linux__)
 extern char *program_invocation_short_name;
@@ -1210,16 +1211,17 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
     vkEnumerateDeviceExtensionProperties(ctx->physical_device, NULL, &ext_count, ext_props);
 
     bool have_memory_fd = false, have_dma_buf = false, have_semaphore_fd = false;
-    bool have_global_priority = false;
+    bool have_global_priority = false, have_drm_format_modifier = false;
     for (uint32_t i = 0; i < ext_count; i++) {
         if (strcmp(ext_props[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) have_memory_fd = true;
         if (strcmp(ext_props[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) have_dma_buf = true;
         if (strcmp(ext_props[i].extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0) have_semaphore_fd = true;
         if (strcmp(ext_props[i].extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) have_global_priority = true;
+        if (strcmp(ext_props[i].extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) have_drm_format_modifier = true;
     }
     free(ext_props);
 
-    const char *device_extensions[4];
+    const char *device_extensions[5];
     uint32_t device_ext_count = 0;
     if (have_memory_fd && have_dma_buf) {
         device_extensions[device_ext_count++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
@@ -1227,6 +1229,9 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
     } else {
         fprintf(stderr, "[bc250-gpu] VK_KHR_external_memory_fd/VK_EXT_external_memory_dma_buf not available - "
                         "vaExportSurfaceHandle() will report unimplemented\n");
+    }
+    if (have_drm_format_modifier) {
+        device_extensions[device_ext_count++] = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME;
     }
     /* VK_KHR_external_semaphore_fd (provides vkImportSemaphoreFdKHR) - lets
      * gpu_compute_wait_for_image_ready() explicitly wait on whatever GPU
@@ -1330,6 +1335,7 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
         ctx->get_memory_fd_properties_khr = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(ctx->device, "vkGetMemoryFdPropertiesKHR");
     }
 
+    ctx->have_drm_format_modifier = have_drm_format_modifier;
     ctx->have_external_semaphore_fd = have_semaphore_fd;
     if (have_semaphore_fd) {
         ctx->import_semaphore_fd_khr = (PFN_vkImportSemaphoreFdKHR)vkGetDeviceProcAddr(ctx->device, "vkImportSemaphoreFdKHR");
@@ -2087,6 +2093,9 @@ int gpu_compute_create_image(gpu_context_t *ctx, int width, int height, int form
             continue;
         }
 
+        image->y_bind_offset = 0;
+        image->uv_bind_offset = uv_offset;
+        image->uses_drm_format_modifier = false;
         break; /* success */
     }
     if (result != VK_SUCCESS) {
@@ -2160,54 +2169,95 @@ int gpu_compute_export_nv12_dmabuf(gpu_context_t *ctx, gpu_memory_t memory, int 
     return 0;
 }
 
-int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
-                                    int dma_buf_fd,
-                                    int width, int height, int format,
-                                    uint32_t y_pitch, uint32_t uv_pitch,
-                                    uint32_t uv_offset, uint32_t data_size,
-                                    gpu_image_t *image, gpu_memory_t *memory)
+static void gpu_compute_clear_import_failure(gpu_context_t *ctx, gpu_image_t *image, gpu_memory_t *memory)
 {
-    if (!ctx || dma_buf_fd < 0 || width <= 0 || height <= 0 || !image || !memory) return -1;
-    if (!ctx->get_memory_fd_khr) return -1;
+    gpu_compute_destroy_image(ctx, *image, *memory);
+    memset(image, 0, sizeof(*image));
+    memset(memory, 0, sizeof(*memory));
+}
 
+static int gpu_compute_try_import_dmabuf_image(gpu_context_t *ctx,
+                                               int dma_buf_fd,
+                                               int width, int height, int format,
+                                               uint32_t y_pitch, uint32_t uv_pitch,
+                                               uint32_t uv_offset, uint32_t data_size,
+                                               bool use_drm_modifier,
+                                               gpu_image_t *image, gpu_memory_t *memory)
+{
     const VkFormat vk_y = (format == GPU_IMAGE_P010) ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
     const VkFormat vk_uv = (format == GPU_IMAGE_P010) ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM;
 
+    memset(image, 0, sizeof(*image));
+    memset(memory, 0, sizeof(*memory));
     image->format = format;
     image->width = width;
     image->height = height;
-    image->current_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    image->current_layout = use_drm_modifier ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED;
+    image->uses_drm_format_modifier = use_drm_modifier;
 
-    VkExternalMemoryImageCreateInfo ext_image_info = {
+    VkSubresourceLayout y_plane_layout = {
+        .offset = 0,
+        .size = 0,
+        .rowPitch = y_pitch,
+        .arrayPitch = 0,
+        .depthPitch = 0
+    };
+    VkSubresourceLayout uv_plane_layout = {
+        .offset = uv_offset,
+        .size = 0,
+        .rowPitch = uv_pitch,
+        .arrayPitch = 0,
+        .depthPitch = 0
+    };
+    VkImageDrmFormatModifierExplicitCreateInfoEXT y_modifier_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+        .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+        .drmFormatModifierPlaneCount = 1,
+        .pPlaneLayouts = &y_plane_layout
+    };
+    VkImageDrmFormatModifierExplicitCreateInfoEXT uv_modifier_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+        .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+        .drmFormatModifierPlaneCount = 1,
+        .pPlaneLayouts = &uv_plane_layout
+    };
+    VkExternalMemoryImageCreateInfo y_ext_image_info = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .pNext = use_drm_modifier ? &y_modifier_info : NULL,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+    };
+    VkExternalMemoryImageCreateInfo uv_ext_image_info = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .pNext = use_drm_modifier ? &uv_modifier_info : NULL,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
     };
 
     VkImageCreateInfo y_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext = &ext_image_info,
+        .pNext = &y_ext_image_info,
         .imageType = VK_IMAGE_TYPE_2D,
         .format = vk_y,
         .extent = { (uint32_t)width, (uint32_t)height, 1 },
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_LINEAR,
+        .tiling = use_drm_modifier ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
         .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = use_drm_modifier ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED
     };
 
     VkResult result = vkCreateImage(ctx->device, &y_info, NULL, &image->y_plane);
     if (result != VK_SUCCESS) return -1;
 
     VkImageCreateInfo uv_info = y_info;
+    uv_info.pNext = &uv_ext_image_info;
     uv_info.format = vk_uv;
     uv_info.extent.width = width / 2;
     uv_info.extent.height = height / 2;
     result = vkCreateImage(ctx->device, &uv_info, NULL, &image->uv_plane);
     if (result != VK_SUCCESS) {
-        vkDestroyImage(ctx->device, image->y_plane, NULL);
-        image->y_plane = VK_NULL_HANDLE;
+        gpu_compute_clear_import_failure(ctx, image, memory);
         return -1;
     }
 
@@ -2215,17 +2265,29 @@ int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
     vkGetImageMemoryRequirements(ctx->device, image->y_plane, &y_req);
     vkGetImageMemoryRequirements(ctx->device, image->uv_plane, &uv_req);
 
-    VkDeviceSize align = uv_req.alignment > y_req.alignment ? uv_req.alignment : y_req.alignment;
-    VkDeviceSize expected_uv_offset = (y_req.size + align - 1) & ~(align - 1);
-    if (y_pitch == 0 || uv_pitch == 0 || uv_offset != expected_uv_offset ||
-        data_size < uv_offset + uv_req.size) {
-        vkDestroyImage(ctx->device, image->y_plane, NULL);
-        vkDestroyImage(ctx->device, image->uv_plane, NULL);
-        image->y_plane = VK_NULL_HANDLE;
-        image->uv_plane = VK_NULL_HANDLE;
+    VkDeviceSize uv_bind_offset = 0;
+    VkDeviceSize total_size = 0;
+    if (use_drm_modifier) {
+        if ((uint64_t)y_req.size > (uint64_t)uv_offset) {
+            gpu_compute_clear_import_failure(ctx, image, memory);
+            return -1;
+        }
+        total_size = y_req.size > uv_req.size ? y_req.size : uv_req.size;
+    } else {
+        VkDeviceSize align = uv_req.alignment > y_req.alignment ? uv_req.alignment : y_req.alignment;
+        VkDeviceSize expected_uv_offset = (y_req.size + align - 1) & ~(align - 1);
+        if (uv_offset != expected_uv_offset) {
+            gpu_compute_clear_import_failure(ctx, image, memory);
+            return -1;
+        }
+        uv_bind_offset = uv_offset;
+        total_size = uv_offset + uv_req.size;
+    }
+
+    if (y_pitch == 0 || uv_pitch == 0 || (uint64_t)data_size < (uint64_t)total_size) {
+        gpu_compute_clear_import_failure(ctx, image, memory);
         return -1;
     }
-    VkDeviceSize total_size = uv_offset + uv_req.size;
 
     uint32_t mem_bits = y_req.memoryTypeBits & uv_req.memoryTypeBits;
     if (mem_bits == 0) mem_bits = y_req.memoryTypeBits | uv_req.memoryTypeBits;
@@ -2240,19 +2302,13 @@ int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
         }
     }
     if (mem_bits == 0) {
-        vkDestroyImage(ctx->device, image->y_plane, NULL);
-        vkDestroyImage(ctx->device, image->uv_plane, NULL);
-        image->y_plane = VK_NULL_HANDLE;
-        image->uv_plane = VK_NULL_HANDLE;
+        gpu_compute_clear_import_failure(ctx, image, memory);
         return -1;
     }
 
     int dup_fd = dup(dma_buf_fd);
     if (dup_fd < 0) {
-        vkDestroyImage(ctx->device, image->y_plane, NULL);
-        vkDestroyImage(ctx->device, image->uv_plane, NULL);
-        image->y_plane = VK_NULL_HANDLE;
-        image->uv_plane = VK_NULL_HANDLE;
+        gpu_compute_clear_import_failure(ctx, image, memory);
         return -1;
     }
 
@@ -2284,10 +2340,7 @@ int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
         }
     }
     if (result != VK_SUCCESS) {
-        vkDestroyImage(ctx->device, image->y_plane, NULL);
-        vkDestroyImage(ctx->device, image->uv_plane, NULL);
-        image->y_plane = VK_NULL_HANDLE;
-        image->uv_plane = VK_NULL_HANDLE;
+        gpu_compute_clear_import_failure(ctx, image, memory);
         return -1;
     }
 
@@ -2296,23 +2349,51 @@ int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
 
     result = vkBindImageMemory(ctx->device, image->y_plane, memory->memory, 0);
     if (result == VK_SUCCESS) {
-        result = vkBindImageMemory(ctx->device, image->uv_plane, memory->memory, uv_offset);
+        result = vkBindImageMemory(ctx->device, image->uv_plane, memory->memory, uv_bind_offset);
     }
+    image->y_bind_offset = 0;
+    image->uv_bind_offset = uv_bind_offset;
     if (result == VK_SUCCESS) {
         gpu_nv12_layout_t layout;
         if (gpu_compute_get_nv12_layout(ctx, image, *memory, &layout) != 0 ||
             layout.y_pitch != y_pitch || layout.uv_pitch != uv_pitch ||
-            layout.uv_offset != uv_offset) {
+            layout.y_offset != 0 || layout.uv_offset != uv_offset) {
             result = VK_ERROR_UNKNOWN;
         }
     }
     if (result != VK_SUCCESS) {
-        gpu_compute_destroy_image(ctx, *image, *memory);
-        image->y_plane = VK_NULL_HANDLE;
-        image->uv_plane = VK_NULL_HANDLE;
-        memory->memory = VK_NULL_HANDLE;
+        gpu_compute_clear_import_failure(ctx, image, memory);
         return -1;
     }
+
+    return 0;
+}
+
+int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
+                                    int dma_buf_fd,
+                                    int width, int height, int format,
+                                    uint32_t y_pitch, uint32_t uv_pitch,
+                                    uint32_t uv_offset, uint32_t data_size,
+                                    gpu_image_t *image, gpu_memory_t *memory)
+{
+    if (!ctx || dma_buf_fd < 0 || width <= 0 || height <= 0 || !image || !memory) return -1;
+    if (!ctx->get_memory_fd_khr) return -1;
+
+    const VkFormat vk_y = (format == GPU_IMAGE_P010) ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
+    const VkFormat vk_uv = (format == GPU_IMAGE_P010) ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM;
+    int imported = -1;
+
+    if (ctx->have_drm_format_modifier) {
+        imported = gpu_compute_try_import_dmabuf_image(ctx, dma_buf_fd, width, height, format,
+                                                       y_pitch, uv_pitch, uv_offset, data_size,
+                                                       true, image, memory);
+    }
+    if (imported != 0) {
+        imported = gpu_compute_try_import_dmabuf_image(ctx, dma_buf_fd, width, height, format,
+                                                       y_pitch, uv_pitch, uv_offset, data_size,
+                                                       false, image, memory);
+    }
+    if (imported != 0) return -1;
 
     VkImageViewCreateInfo view_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -2321,14 +2402,10 @@ int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
         .format = vk_y,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
     };
-    result = vkCreateImageView(ctx->device, &view_info, NULL, &image->y_view);
+    VkResult result = vkCreateImageView(ctx->device, &view_info, NULL, &image->y_view);
     if (result != VK_SUCCESS) {
         fprintf(stderr, "[bc250-gpu] Vulkan error %d at %s:%d (y_view)\n", result, __FILE__, __LINE__);
-        gpu_compute_destroy_image(ctx, *image, *memory);
-        image->y_plane = VK_NULL_HANDLE;
-        image->uv_plane = VK_NULL_HANDLE;
-        image->y_view = VK_NULL_HANDLE;
-        memory->memory = VK_NULL_HANDLE;
+        gpu_compute_clear_import_failure(ctx, image, memory);
         return -1;
     }
 
@@ -2337,12 +2414,7 @@ int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
     result = vkCreateImageView(ctx->device, &view_info, NULL, &image->uv_view);
     if (result != VK_SUCCESS) {
         fprintf(stderr, "[bc250-gpu] Vulkan error %d at %s:%d (uv_view)\n", result, __FILE__, __LINE__);
-        gpu_compute_destroy_image(ctx, *image, *memory);
-        image->y_plane = VK_NULL_HANDLE;
-        image->uv_plane = VK_NULL_HANDLE;
-        image->y_view = VK_NULL_HANDLE;
-        image->uv_view = VK_NULL_HANDLE;
-        memory->memory = VK_NULL_HANDLE;
+        gpu_compute_clear_import_failure(ctx, image, memory);
         return -1;
     }
 
@@ -2596,29 +2668,27 @@ int gpu_compute_get_nv12_layout(gpu_context_t *ctx, gpu_image_t *image, gpu_memo
     if (!ctx || !image || !memory.memory || !layout) return -1;
 
     /* Same math gpu_compute_upload_nv12()/gpu_compute_download_nv12() use
-     * to address this image's real memory: per-plane row pitch + offset via
-     * vkGetImageSubresourceLayout(), and the real inter-plane bind offset
-     * via vkGetImageMemoryRequirements() + alignment (must match the bind
-     * performed in gpu_compute_create_image() exactly, since that's the
-     * memory layout actually being described). */
-    VkImageSubresource subresource_y = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+     * to address this image's real memory: per-plane row pitch + subresource
+     * offset via vkGetImageSubresourceLayout(), plus the real bind offsets
+     * recorded when the planes were bound. DRM-format-modifier images put
+     * their explicit foreign plane offsets in the subresource layout and are
+     * both bound at memory offset zero; legacy linear images use a nonzero
+     * UV bind offset instead. */
+    VkImageAspectFlags aspect = image->uses_drm_format_modifier
+                                ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT
+                                : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageSubresource subresource_y = { aspect, 0, 0 };
     VkSubresourceLayout layout_y;
     vkGetImageSubresourceLayout(ctx->device, image->y_plane, &subresource_y, &layout_y);
 
-    VkMemoryRequirements y_req, uv_req;
-    vkGetImageMemoryRequirements(ctx->device, image->y_plane, &y_req);
-    vkGetImageMemoryRequirements(ctx->device, image->uv_plane, &uv_req);
-    VkDeviceSize align = uv_req.alignment > y_req.alignment ? uv_req.alignment : y_req.alignment;
-    VkDeviceSize uv_bind_offset = (y_req.size + align - 1) & ~(align - 1);
-
-    VkImageSubresource subresource_uv = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+    VkImageSubresource subresource_uv = { aspect, 0, 0 };
     VkSubresourceLayout layout_uv;
     vkGetImageSubresourceLayout(ctx->device, image->uv_plane, &subresource_uv, &layout_uv);
 
     layout->y_pitch = (uint32_t)layout_y.rowPitch;
-    layout->y_offset = (uint64_t)layout_y.offset;
+    layout->y_offset = image->y_bind_offset + (uint64_t)layout_y.offset;
     layout->uv_pitch = (uint32_t)layout_uv.rowPitch;
-    layout->uv_offset = (uint64_t)(uv_bind_offset + layout_uv.offset);
+    layout->uv_offset = image->uv_bind_offset + (uint64_t)layout_uv.offset;
     layout->total_size = (uint64_t)memory.size;
     return 0;
 }
@@ -2740,19 +2810,8 @@ int gpu_compute_upload_nv12(gpu_context_t *ctx, gpu_image_t *image, gpu_memory_t
      * doesn't cover. */
     bc250_debug_dump_nv12_frame(y_plane, y_pitch, uv_plane, uv_pitch, width, height);
 
-    VkImageSubresource subresource_y = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
-    VkSubresourceLayout layout_y;
-    vkGetImageSubresourceLayout(ctx->device, image->y_plane, &subresource_y, &layout_y);
-
-    VkMemoryRequirements y_req, uv_req;
-    vkGetImageMemoryRequirements(ctx->device, image->y_plane, &y_req);
-    vkGetImageMemoryRequirements(ctx->device, image->uv_plane, &uv_req);
-    VkDeviceSize align = uv_req.alignment > y_req.alignment ? uv_req.alignment : y_req.alignment;
-    VkDeviceSize uv_offset = (y_req.size + align - 1) & ~(align - 1);
-
-    VkImageSubresource subresource_uv = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
-    VkSubresourceLayout layout_uv;
-    vkGetImageSubresourceLayout(ctx->device, image->uv_plane, &subresource_uv, &layout_uv);
+    gpu_nv12_layout_t lay;
+    if (gpu_compute_get_nv12_layout(ctx, image, memory, &lay) != 0) return -1;
 
     uint8_t *mapped = (uint8_t *)memory.mapped_ptr;
     int needs_unmap = 0;
@@ -2766,14 +2825,14 @@ int gpu_compute_upload_nv12(gpu_context_t *ctx, gpu_image_t *image, gpu_memory_t
     /* See the download: a row is `width` samples, not `width` bytes. */
     const size_t row = (size_t)width * (image->format == GPU_IMAGE_P010 ? 2 : 1);
 
-    uint8_t *dst_y = mapped + layout_y.offset;
+    uint8_t *dst_y = mapped + lay.y_offset;
     for (int r = 0; r < height; r++) {
-        memcpy(dst_y + (size_t)r * layout_y.rowPitch, y_plane + (size_t)r * y_pitch, row);
+        memcpy(dst_y + (size_t)r * lay.y_pitch, y_plane + (size_t)r * y_pitch, row);
     }
 
-    uint8_t *dst_uv = mapped + uv_offset + layout_uv.offset;
+    uint8_t *dst_uv = mapped + lay.uv_offset;
     for (int r = 0; r < height / 2; r++) {
-        memcpy(dst_uv + (size_t)r * layout_uv.rowPitch, uv_plane + (size_t)r * uv_pitch, row);
+        memcpy(dst_uv + (size_t)r * lay.uv_pitch, uv_plane + (size_t)r * uv_pitch, row);
     }
 
     if (needs_unmap) {
@@ -2873,19 +2932,8 @@ int gpu_compute_download_nv12(gpu_context_t *ctx, gpu_image_t *image, gpu_memory
                              int width, int height) {
     if (!ctx || !image || !memory.memory || !y_plane || !uv_plane) return -1;
 
-    VkImageSubresource subresource_y = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
-    VkSubresourceLayout layout_y;
-    vkGetImageSubresourceLayout(ctx->device, image->y_plane, &subresource_y, &layout_y);
-
-    VkMemoryRequirements y_req, uv_req;
-    vkGetImageMemoryRequirements(ctx->device, image->y_plane, &y_req);
-    vkGetImageMemoryRequirements(ctx->device, image->uv_plane, &uv_req);
-    VkDeviceSize align = uv_req.alignment > y_req.alignment ? uv_req.alignment : y_req.alignment;
-    VkDeviceSize uv_offset = (y_req.size + align - 1) & ~(align - 1);
-
-    VkImageSubresource subresource_uv = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
-    VkSubresourceLayout layout_uv;
-    vkGetImageSubresourceLayout(ctx->device, image->uv_plane, &subresource_uv, &layout_uv);
+    gpu_nv12_layout_t lay;
+    if (gpu_compute_get_nv12_layout(ctx, image, memory, &lay) != 0) return -1;
 
     uint8_t *mapped = (uint8_t *)memory.mapped_ptr;
     int needs_unmap = 0;
@@ -2903,8 +2951,8 @@ int gpu_compute_download_nv12(gpu_context_t *ctx, gpu_image_t *image, gpu_memory
 
     wc_copy_job_t job = {
         .dst = { y_plane, uv_plane }, .dst_pitch = { y_pitch, uv_pitch },
-        .src = { mapped + layout_y.offset, mapped + uv_offset + layout_uv.offset },
-        .src_pitch = { layout_y.rowPitch, layout_uv.rowPitch },
+        .src = { mapped + lay.y_offset, mapped + lay.uv_offset },
+        .src_pitch = { (VkDeviceSize)lay.y_pitch, (VkDeviceSize)lay.uv_pitch },
         .row = row, .rows_y = height, .avx2 = wc_has_avx2(),
     };
     const int rows = height + height / 2;
