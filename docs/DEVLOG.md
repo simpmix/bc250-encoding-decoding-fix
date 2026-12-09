@@ -4586,3 +4586,40 @@ Additional real FFmpeg validation on BC-250 hardware:
 
 No Sunshine/Moonlight or OBS validation was performed for this branch; that
 remains required before treating the change as fully real-client validated.
+
+## 46. Partial VA slice delivery is compacted before H.264/HEVC decode
+
+### 46.1 Root cause
+
+Both decode render paths rejected every slice parameter whose
+`slice_data_flag` was not `VA_SLICE_DATA_FLAG_ALL`. That rejects a legal
+VA-API delivery mode: libva allows one logical slice to be supplied as a
+`BEGIN`, zero or more `MIDDLE`, and an `END` chunk, with the repeated slice
+parameter carrying the size and offset of that chunk. The rejection was a
+stub, not a decoder limitation: the driver already copies slice bytes into
+driver-owned contiguous storage before dropping the lock, so the missing
+work was to reassemble chunks into whole logical slices before header
+parsing.
+
+### 46.2 Fix
+
+`va_decode.c` and `va_decode_hevc.c` now compact partial deliveries before
+decode. `BEGIN` starts a logical slice, `MIDDLE` chunks append to it, and
+`END` publishes it with the first chunk's slice parameters. Complete
+`VA_SLICE_DATA_FLAG_ALL` slices keep the old zero-copy-in-place behaviour;
+the compaction path only runs when a partial flag is present. Malformed
+sequences — orphan continuations, a new slice before `END`, missing chunk
+data, invalid flag values, or an unterminated `BEGIN` — now fail with
+`VA_STATUS_ERROR_INVALID_PARAMETER` instead of `VA_STATUS_ERROR_UNIMPLEMENTED`.
+The application-buffer-lifetime invariant is unchanged: bytes are copied into
+driver-owned storage during `vaRenderPicture()`, and decode still never reads
+application buffers after the driver lock is dropped.
+
+### 46.3 Validation
+
+Added `PartialSliceTest`, covering H.264 and HEVC `BEGIN/MIDDLE/END`
+reassembly byte-for-byte and rejection of an orphan `MIDDLE`. The full
+16-test CTest suite passes on BC-250 hardware, including the existing H.264
+and HEVC bitstream, decode-unit, encode, x264, and x265 tests. No real-client
+regression is expected because clients that already send whole slices never
+enter the new compaction path.
