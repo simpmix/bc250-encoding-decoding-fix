@@ -941,7 +941,28 @@ VAStatus bc250_CreateBuffer(VADriverContextP ctx, VAContextID context, VABufferT
             b->gpu_mem = VK_NULL_HANDLE;
             b->derived_surface = VA_INVALID_SURFACE;
 
-            size_t total_alloc = (size_t)size * num_elements;
+            /* A coded buffer that is exactly as large as the application
+             * asked for is not large enough merely because the application
+             * says so: conservative clients size it from the bitrate they
+             * expect, not from the worst frame this encoder can legally
+             * produce (BC250_FORCE_QP and high-entropy input both reach far
+             * past that). The encoder already keeps a width*height*4 + 64K
+             * host scratch buffer for the same worst case; size the coded
+             * buffer's backing store from the context the same way. This is
+             * backing-store capacity, not a rate-control constraint, and it
+             * matches Mesa VA's practice of allocating behind conservative
+             * applications rather than overrunning or silently dropping the
+             * frame. */
+            if (type == VAEncCodedBufferType && VALID_ID(context, MAX_CONTEXTS) &&
+                data->contexts[context].allocated) {
+                const bc250_context *c = &data->contexts[context];
+                size_t minimum = (size_t)c->width * (size_t)c->height * 4u + 65536u;
+                if (minimum > UINT32_MAX) minimum = UINT32_MAX;
+                if ((size_t)b->size < minimum)
+                    b->size = (unsigned int)minimum;
+            }
+
+            size_t total_alloc = (size_t)b->size * num_elements;
             if (type == VAEncCodedBufferType) {
                 total_alloc += sizeof(VACodedBufferSegment);
             }
