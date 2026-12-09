@@ -238,6 +238,7 @@ struct bc250_buffer {
     VABufferType type;
     unsigned int size;
     unsigned int num_elements;
+    size_t alloc_bytes;
     void *data;
     int mapped;
     int is_derived;
@@ -276,6 +277,18 @@ typedef struct {
 
 #define DRIVER_LOCK(data)   pthread_mutex_lock(&(data)->lock)
 #define DRIVER_UNLOCK(data) pthread_mutex_unlock(&(data)->lock)
+
+typedef struct {
+    size_t off;
+    size_t len;
+    uint32_t flag;
+    int src_idx;
+} bc250_slice_chunk_t;
+
+/* Shared VA_SLICE_DATA_FLAG_BEGIN/MIDDLE/END state machine and buffer compaction. */
+VAStatus bc250_compact_slice_chunks(uint8_t *data, size_t *n_data,
+                                    bc250_slice_chunk_t *chunks, int n_in,
+                                    int *n_out);
 
 /* H.264 decoding, VAEntrypointVLD - va_decode.c */
 void bc250_dec_reset(bc250_context *c);

@@ -4623,3 +4623,14 @@ reassembly byte-for-byte and rejection of an orphan `MIDDLE`. The full
 and HEVC bitstream, decode-unit, encode, x264, and x265 tests. No real-client
 regression is expected because clients that already send whole slices never
 enter the new compaction path.
+
+## 47. Release v0.5.8: Coded-Buffer Capacity, Partial VA Slice Compaction & VA-API Hardening
+
+### 47.1 Review Fixes & Deduplication (PR #68 + PR #69)
+* In [`approach1-compute-encoder/src/va_backend.c`](../approach1-compute-encoder/src/va_backend.c) and [`approach1-compute-encoder/src/va_backend.h`](../approach1-compute-encoder/src/va_backend.h), updated `bc250_CreateBuffer()` to compare total caller byte capacity (`caller_bytes < min64`) instead of inflating `b->size` independently of `num_elements` (preventing multi-element over-allocation), guarded 32-bit multiplication/addition overflows, and enforced initial `alloc_bytes` capacity bounds in `bc250_BufferSetNumElements()`.
+* Extracted a shared `bc250_compact_slice_chunks()` state machine and buffer compaction helper in [`approach1-compute-encoder/src/va_decode.c`](../approach1-compute-encoder/src/va_decode.c), used by both `bc250_dec_compact_slices()` and `bc250_hevc_dec_compact_slices()` in [`approach1-compute-encoder/src/va_decode_hevc.c`](../approach1-compute-encoder/src/va_decode_hevc.c), eliminating ~85 lines of duplicate code while adding overflow-safe offset/length checks (`grow_data()` and `bc250_*_dec_render()`) and zero-length `memmove()` guards (`NULL` data safety).
+
+### 47.2 Warning Cleanups, Expanded Tests & v0.5.8 Synchronization
+* Removed fixed-array pointer `-Waddress` warnings in `bc250_CreateSurfaces2()` (`va_backend.c`).
+* Expanded [`approach1-compute-encoder/tests/test_va_api.c`](../approach1-compute-encoder/tests/test_va_api.c) (`(size=1, num_elements=1024)` coded-buffer normalization and `vaBufferSetNumElements` capacity enforcement) and [`approach1-compute-encoder/tests/test_partial_slices.c`](../approach1-compute-encoder/tests/test_partial_slices.c) (mixed `ALL`+partial slices, zero-byte `END` continuations, unterminated/nested `BEGIN`, orphan `END`, invalid flag, and HEVC orphan continuation rejection).
+* Updated [`README.md`](../README.md), [`docs/testing-guide.md`](../docs/testing-guide.md) (16 CTest suites), [`docs/release_notes_v0.5.8.md`](./release_notes_v0.5.8.md), and synchronized packaging manifests and tools to `v0.5.8`.

@@ -853,6 +853,24 @@ int main(void) {
 
         ctx.vtable->vaDestroyBuffer(&ctx, small_pic_buf);
         ctx.vtable->vaDestroyBuffer(&ctx, small_coded);
+
+        /* Multi-element small coded-buffer request must normalize to worst-case
+         * single-element capacity without multiplying minimum * num_elements. */
+        VABufferID multi_coded = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, small_ctx, VAEncCodedBufferType, 1, 1024, NULL, &multi_coded) == VA_STATUS_SUCCESS);
+        assert(drv_data->buffers[multi_coded].size >= 320u * 180u * 4u + 65536u);
+        assert(drv_data->buffers[multi_coded].num_elements == 1);
+        assert(drv_data->buffers[multi_coded].alloc_bytes == drv_data->buffers[multi_coded].size);
+        ctx.vtable->vaDestroyBuffer(&ctx, multi_coded);
+
+        /* vaBufferSetNumElements must enforce initial allocation capacity bounds. */
+        VABufferID elem_buf = VA_INVALID_ID;
+        assert(ctx.vtable->vaCreateBuffer(&ctx, small_ctx, VASliceParameterBufferType,
+                                          sizeof(VASliceParameterBufferH264), 4, NULL, &elem_buf) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaBufferSetNumElements(&ctx, elem_buf, 2) == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaBufferSetNumElements(&ctx, elem_buf, 5) == VA_STATUS_ERROR_INVALID_PARAMETER);
+        ctx.vtable->vaDestroyBuffer(&ctx, elem_buf);
+
         ctx.vtable->vaDestroyContext(&ctx, small_ctx);
 
         /* Verify Tier 3 failover skips GPU submission and leaves surface gpu_slot == -1 */

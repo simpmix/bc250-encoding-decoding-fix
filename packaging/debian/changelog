@@ -1,3 +1,13 @@
+bc250-vaapi (0.5.8-1) unstable; urgency=medium
+
+  * Size VAEncCodedBufferType backing stores for worst-case high-entropy frames with multi-element and 32-bit overflow guards.
+  * Support partial VA_SLICE_DATA_FLAG_BEGIN/MIDDLE/END slice delivery compaction in H.264 and HEVC decode via shared chunk helper.
+  * Enforce initial allocation capacity bounds in vaBufferSetNumElements() and fix remaining -Waddress compiler warnings.
+  * Add PartialSliceTest and expanded VA-API coded-buffer/slice-compaction/bounds regression tests.
+  * Synchronize packaging and versioning to 0.5.8.
+
+ -- BC-250 Project Contributors <support@bc250.org>  Wed, 09 Dec 2026 20:10:00 +0530
+
 bc250-vaapi (0.5.7-1) unstable; urgency=medium
 
   * Bit-exact ITU-T H.264 deblock shader (chroma filtering, strong bS=4, MB raster order via 2-MB-lag row walkers).

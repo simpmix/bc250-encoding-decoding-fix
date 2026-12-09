@@ -224,6 +224,6 @@ sudo cmake --install build
 * **Special Thanks**:
   * **Mattia Tadini (@MTSistemi)** for authoring the complete bit-exact H.264 & HEVC decoders (`VAEntrypointVLD`), multi-slice HEVC, 16-bit Vulkan features, and distro packaging.
   * **Shalasere** for SPS crop research, Table 8-10 chroma QP mapping, and CABAC residual optimizations.
-  * **nglmercer** for `vaSyncSurface()` timeout recovery, `dynamic_governor_update_skipped()`, and the `SyncSurfaceTimeoutTest` regression suite.
+  * **nglmercer** for `vaSyncSurface()` timeout recovery, worst-case coded-buffer sizing, partial VA slice compaction, and the `SyncSurfaceTimeoutTest` / `PartialSliceTest` regression suites.
   * **loomen** for bit-exact ITU-T H.264 deblock filtering, SPS VUI colour propagation, MB edge-padding replication, and the `tools/drift-harness` bit-exact verifier.
   * **Community Testers**: `oblique99`, `Cosmos`, `land_and_air`, `VoidDave` (Issue #62 Bazzite portability testing), `Ansigo` (4K60 streaming & decode wavefront optimization testing).

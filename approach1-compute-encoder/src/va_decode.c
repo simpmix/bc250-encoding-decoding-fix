@@ -70,9 +70,14 @@ static bool grow_slices(bc250_context *c)
 
 static bool grow_data(bc250_context *c, size_t count)
 {
-    if (c->dec_state.n_data + count <= c->dec_state.cap_data) return true;
+    if (c->dec_state.n_data > SIZE_MAX - count) return false;
+    const size_t need = c->dec_state.n_data + count;
+    if (need <= c->dec_state.cap_data) return true;
     size_t fresh = c->dec_state.cap_data ? c->dec_state.cap_data : 65536;
-    while (fresh < c->dec_state.n_data + count) fresh *= 2;
+    while (fresh < need) {
+        if (fresh > SIZE_MAX / 2) { fresh = need; break; }
+        fresh *= 2;
+    }
     void *p = realloc(c->dec_state.data, fresh);
     if (!p) return false;
     c->dec_state.data = p;
@@ -83,9 +88,84 @@ static bool grow_data(bc250_context *c, size_t count)
 /* VA can deliver one slice in several BEGIN/MIDDLE/END chunks. The render
  * path stores each chunk as its own entry because the continuation's size
  * and offset only exist on the repeated slice parameter; compact those
- * entries back into whole logical slices before the decoder sees them.
- * The memmove destination never overtakes the source because chunks are
- * consumed in arrival order; it only removes gaps left by skipped entries. */
+ * entries back into whole logical slices before the decoder sees them. */
+VAStatus bc250_compact_slice_chunks(uint8_t *data, size_t *n_data,
+                                    bc250_slice_chunk_t *chunks, int n_in,
+                                    int *n_out)
+{
+    if (!n_data || !chunks || !n_out || n_in <= 0)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    const size_t orig_n_data = *n_data;
+    size_t write_off = 0;
+    int out_idx = 0;
+    bool open = false;
+    bc250_slice_chunk_t cur = {0};
+
+    for (int i = 0; i < n_in; i++) {
+        const uint32_t flag = chunks[i].flag;
+        const bool has_data = chunks[i].off != (size_t)-1;
+        const bool valid_flag = flag == VA_SLICE_DATA_FLAG_ALL ||
+                                flag == VA_SLICE_DATA_FLAG_BEGIN ||
+                                flag == VA_SLICE_DATA_FLAG_MIDDLE ||
+                                flag == VA_SLICE_DATA_FLAG_END;
+        if (!valid_flag)
+            return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+        if (!has_data) {
+            if (flag != VA_SLICE_DATA_FLAG_ALL || open)
+                return VA_STATUS_ERROR_INVALID_PARAMETER;
+            continue;
+        }
+
+        if (open && flag != VA_SLICE_DATA_FLAG_MIDDLE && flag != VA_SLICE_DATA_FLAG_END)
+            return VA_STATUS_ERROR_INVALID_PARAMETER;
+        if ((flag == VA_SLICE_DATA_FLAG_MIDDLE || flag == VA_SLICE_DATA_FLAG_END) && !open)
+            return VA_STATUS_ERROR_INVALID_PARAMETER;
+        if (chunks[i].off > orig_n_data || chunks[i].len > orig_n_data - chunks[i].off)
+            return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+        if (chunks[i].len > 0) {
+            if (!data) return VA_STATUS_ERROR_INVALID_PARAMETER;
+            if (write_off != chunks[i].off)
+                memmove(data + write_off, data + chunks[i].off, chunks[i].len);
+        }
+
+        if (flag == VA_SLICE_DATA_FLAG_ALL) {
+            chunks[out_idx++] = (bc250_slice_chunk_t){
+                .off = write_off,
+                .len = chunks[i].len,
+                .flag = flag,
+                .src_idx = chunks[i].src_idx,
+            };
+        } else if (flag == VA_SLICE_DATA_FLAG_BEGIN) {
+            cur = (bc250_slice_chunk_t){
+                .off = write_off,
+                .len = chunks[i].len,
+                .flag = flag,
+                .src_idx = chunks[i].src_idx,
+            };
+            open = true;
+        } else {
+            if (cur.len > SIZE_MAX - chunks[i].len)
+                return VA_STATUS_ERROR_INVALID_PARAMETER;
+            cur.len += chunks[i].len;
+            if (flag == VA_SLICE_DATA_FLAG_END) {
+                chunks[out_idx++] = cur;
+                open = false;
+            }
+        }
+        write_off += chunks[i].len;
+    }
+
+    if (open)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    *n_data = write_off;
+    *n_out = out_idx;
+    return VA_STATUS_SUCCESS;
+}
+
 VAStatus bc250_dec_compact_slices(bc250_context *c)
 {
     if (!c || c->dec_state.n_slices <= 0) return VA_STATUS_SUCCESS;
@@ -99,80 +179,44 @@ VAStatus bc250_dec_compact_slices(bc250_context *c)
     }
     if (!any_partial) return VA_STATUS_SUCCESS;
 
+    const int n_in = c->dec_state.n_slices;
     struct bc250_dec_slice *in = c->dec_state.slices;
-    struct bc250_dec_slice *out = calloc((size_t)c->dec_state.n_slices, sizeof(*out));
-    if (!out) return VA_STATUS_ERROR_ALLOCATION_FAILED;
-
-    size_t write_off = 0;
-    int n_out = 0;
-    bool open = false;
-    struct bc250_dec_slice cur;
-    memset(&cur, 0, sizeof(cur));
-
-    for (int i = 0; i < c->dec_state.n_slices; i++) {
-        const uint32_t flag = in[i].p.slice_data_flag;
-        const bool has_data = in[i].off != (size_t)-1;
-        const bool valid_flag = flag == VA_SLICE_DATA_FLAG_ALL ||
-                                flag == VA_SLICE_DATA_FLAG_BEGIN ||
-                                flag == VA_SLICE_DATA_FLAG_MIDDLE ||
-                                flag == VA_SLICE_DATA_FLAG_END;
-        if (!valid_flag) {
-            free(out);
-            return VA_STATUS_ERROR_INVALID_PARAMETER;
-        }
-        if (!has_data) {
-            if (flag != VA_SLICE_DATA_FLAG_ALL || open) {
-                free(out);
-                return VA_STATUS_ERROR_INVALID_PARAMETER;
-            }
-            continue;
-        }
-
-        if (open && flag != VA_SLICE_DATA_FLAG_MIDDLE && flag != VA_SLICE_DATA_FLAG_END) {
-            free(out);
-            return VA_STATUS_ERROR_INVALID_PARAMETER;
-        }
-        if ((flag == VA_SLICE_DATA_FLAG_MIDDLE || flag == VA_SLICE_DATA_FLAG_END) && !open) {
-            free(out);
-            return VA_STATUS_ERROR_INVALID_PARAMETER;
-        }
-        if ((size_t)in[i].off + in[i].len > c->dec_state.n_data) {
-            free(out);
-            return VA_STATUS_ERROR_INVALID_PARAMETER;
-        }
-
-        memmove(c->dec_state.data + write_off,
-                c->dec_state.data + in[i].off, in[i].len);
-
-        if (flag == VA_SLICE_DATA_FLAG_ALL) {
-            cur = in[i];
-            cur.off = write_off;
-            cur.len = in[i].len;
-            out[n_out++] = cur;
-        } else if (flag == VA_SLICE_DATA_FLAG_BEGIN) {
-            cur = in[i];
-            cur.off = write_off;
-            cur.len = in[i].len;
-            open = true;
-        } else {
-            cur.len += in[i].len;
-            if (flag == VA_SLICE_DATA_FLAG_END) {
-                out[n_out++] = cur;
-                open = false;
-            }
-        }
-        write_off += in[i].len;
-    }
-
-    if (open) {
+    struct bc250_dec_slice *out = calloc((size_t)n_in, sizeof(*out));
+    bc250_slice_chunk_t *chunks = calloc((size_t)n_in, sizeof(*chunks));
+    if (!out || !chunks) {
         free(out);
-        return VA_STATUS_ERROR_INVALID_PARAMETER;
+        free(chunks);
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
 
+    for (int i = 0; i < n_in; i++) {
+        chunks[i] = (bc250_slice_chunk_t){
+            .off = in[i].off,
+            .len = in[i].len,
+            .flag = in[i].p.slice_data_flag,
+            .src_idx = i,
+        };
+    }
+
+    int n_out = 0;
+    const VAStatus st = bc250_compact_slice_chunks(c->dec_state.data, &c->dec_state.n_data,
+                                                   chunks, n_in, &n_out);
+    if (st != VA_STATUS_SUCCESS || n_out <= 0) {
+        free(out);
+        free(chunks);
+        return st != VA_STATUS_SUCCESS ? st : VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+
+    for (int i = 0; i < n_out; i++) {
+        out[i] = in[chunks[i].src_idx];
+        out[i].off = chunks[i].off;
+        out[i].len = chunks[i].len;
+    }
+
+    free(chunks);
     free(in);
     c->dec_state.slices = out;
     c->dec_state.n_slices = n_out;
-    c->dec_state.n_data = write_off;
     return VA_STATUS_SUCCESS;
 }
 
@@ -225,13 +269,15 @@ VAStatus bc250_dec_render(bc250_context *c, bc250_buffer *b)
         for (int i = 0; i < c->dec_state.n_slices; i++) {
             if (c->dec_state.slices[i].off != (size_t)-1) continue;
             const VASliceParameterBufferH264 *p = &c->dec_state.slices[i].p;
-            if ((size_t)p->slice_data_offset + p->slice_data_size > total)
+            if ((size_t)p->slice_data_offset > total ||
+                (size_t)p->slice_data_size > total - (size_t)p->slice_data_offset)
                 return VA_STATUS_ERROR_INVALID_PARAMETER;
             if (!grow_data(c, p->slice_data_size))
                 return VA_STATUS_ERROR_ALLOCATION_FAILED;
-            memcpy(c->dec_state.data + c->dec_state.n_data,
-                   (const uint8_t *)b->data + p->slice_data_offset,
-                   p->slice_data_size);
+            if (p->slice_data_size > 0)
+                memcpy(c->dec_state.data + c->dec_state.n_data,
+                       (const uint8_t *)b->data + p->slice_data_offset,
+                       p->slice_data_size);
             c->dec_state.slices[i].off = c->dec_state.n_data;
             c->dec_state.slices[i].len = p->slice_data_size;
             c->dec_state.n_data += p->slice_data_size;

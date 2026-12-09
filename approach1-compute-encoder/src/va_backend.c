@@ -572,8 +572,8 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
                 bc250_surface *surf = &data->surfaces[i];
                 memset(surf, 0, sizeof(*surf));
                 int fd = (int)ext_bufs->buffers[allocated];
-                uint32_t stride = ext_bufs->pitches ? ext_bufs->pitches[0] : 0;
-                uint32_t offset = (ext_bufs->offsets && ext_bufs->num_planes > 1) ? ext_bufs->offsets[1] : 0;
+                uint32_t stride = ext_bufs->pitches[0];
+                uint32_t offset = (ext_bufs->num_planes > 1) ? ext_bufs->offsets[1] : 0;
 
                 if (gpu_compute_import_dmabuf_image(&data->gpu, fd, width, height, gpu_format,
                                                     stride, offset, &surf->image, &surf->memory) != 0) {
@@ -933,6 +933,12 @@ VAStatus bc250_CreateBuffer(VADriverContextP ctx, VAContextID context, VABufferT
         if (!data->buffers[i].allocated) {
             data->next_buffer_hint = (i + 1) % MAX_BUFFERS;
             bc250_buffer *b = &data->buffers[i];
+            if (num_elements > 0 && (size_t)size > SIZE_MAX / num_elements) {
+                DRIVER_UNLOCK(data);
+                return VA_STATUS_ERROR_ALLOCATION_FAILED;
+            }
+            const size_t caller_bytes = (size_t)size * num_elements;
+
             b->type = type;
             b->size = size;
             b->num_elements = num_elements;
@@ -956,14 +962,30 @@ VAStatus bc250_CreateBuffer(VADriverContextP ctx, VAContextID context, VABufferT
             if (type == VAEncCodedBufferType && VALID_ID(context, MAX_CONTEXTS) &&
                 data->contexts[context].allocated) {
                 const bc250_context *c = &data->contexts[context];
-                size_t minimum = (size_t)c->width * (size_t)c->height * 4u + 65536u;
-                if (minimum > UINT32_MAX) minimum = UINT32_MAX;
-                if ((size_t)b->size < minimum)
-                    b->size = (unsigned int)minimum;
+                if (c->width > 0 && c->height > 0) {
+                    uint64_t min64 = (uint64_t)c->width * (uint64_t)c->height * 4u + 65536u;
+                    uint64_t cap = (uint64_t)UINT32_MAX - sizeof(VACodedBufferSegment);
+                    if (min64 > cap) min64 = cap;
+                    /* Compare total caller bytes rather than multiplying minimum * num_elements,
+                     * so multi-element requests such as (size=1, num_elements=1024) stay bounded. */
+                    if (caller_bytes < min64) {
+                        b->size = (unsigned int)min64;
+                        b->num_elements = 1;
+                    }
+                }
             }
 
-            size_t total_alloc = (size_t)b->size * num_elements;
+            if (b->num_elements > 0 && (size_t)b->size > SIZE_MAX / b->num_elements) {
+                DRIVER_UNLOCK(data);
+                return VA_STATUS_ERROR_ALLOCATION_FAILED;
+            }
+            size_t total_alloc = (size_t)b->size * b->num_elements;
+            b->alloc_bytes = total_alloc;
             if (type == VAEncCodedBufferType) {
+                if (total_alloc > SIZE_MAX - sizeof(VACodedBufferSegment)) {
+                    DRIVER_UNLOCK(data);
+                    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+                }
                 total_alloc += sizeof(VACodedBufferSegment);
             }
 
@@ -979,8 +1001,8 @@ VAStatus bc250_CreateBuffer(VADriverContextP ctx, VAContextID context, VABufferT
                 return VA_STATUS_ERROR_ALLOCATION_FAILED;
             }
             b->allocated = 1;
-            if (data_ptr) {
-                memcpy(b->data, data_ptr, (size_t)size * num_elements);
+            if (data_ptr && caller_bytes > 0) {
+                memcpy(b->data, data_ptr, caller_bytes);
             } else if (type == VAEncCodedBufferType) {
                 VACodedBufferSegment *seg = (VACodedBufferSegment *)b->data;
                 seg->size = 0;
@@ -1007,7 +1029,14 @@ VAStatus bc250_BufferSetNumElements(VADriverContextP ctx, VABufferID buf_id, uns
         DRIVER_UNLOCK(data);
         return VA_STATUS_ERROR_INVALID_BUFFER;
     }
-    data->buffers[buf_id].num_elements = num_elements;
+    bc250_buffer *b = &data->buffers[buf_id];
+    if (num_elements > 0 &&
+        ((size_t)b->size > SIZE_MAX / num_elements ||
+         (size_t)b->size * num_elements > b->alloc_bytes)) {
+        DRIVER_UNLOCK(data);
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+    b->num_elements = num_elements;
     DRIVER_UNLOCK(data);
     return VA_STATUS_SUCCESS;
 }

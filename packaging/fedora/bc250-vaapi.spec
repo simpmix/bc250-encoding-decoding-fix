@@ -16,7 +16,7 @@
 
 Name:           bc250-vaapi
 Epoch:          1
-Version:        0.5.7
+Version:        0.5.8
 Release:        1%{?dist}
 Summary:        VA-API video encoding and decoding for the AMD BC-250
 
@@ -121,6 +121,12 @@ install -Dpm 0755 packaging/common/60-bc250-vaapi \
 %{_prefix}/lib/systemd/user-environment-generators/60-bc250-vaapi
 
 %changelog
+* Wed Dec 09 2026 BC-250 Project Contributors <support@bc250.org> - 1:0.5.8-1
+- Size VAEncCodedBufferType backing stores for worst-case high-entropy frames with multi-element and overflow guards
+- Reassemble partial VA_SLICE_DATA_FLAG_BEGIN/MIDDLE/END slice deliveries in H.264 and HEVC decode
+- Enforce allocation capacity bounds in vaBufferSetNumElements() and resolve -Waddress warnings
+- Add PartialSliceTest and expanded VA-API coded-buffer/compaction integration tests
+
 * Mon Dec 07 2026 BC-250 Project Contributors <support@bc250.org> - 1:0.5.7-1
 - Bit-exact ITU-T H.264 deblocking filter (chroma filtering, strong bS=4, MB raster order)
 - Edge-replication padding for cropped 1080p surfaces with coded-dimension crop and surface bounds guards

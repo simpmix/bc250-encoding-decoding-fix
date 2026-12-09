@@ -35,9 +35,9 @@ This script verifies:
 * VA-API entrypoints and profiles with `vainfo`.
 * Performs a 100-frame hardware encode test.
 
-## 3. Unit Test Suite (15 Test Suites)
+## 3. Unit Test Suite (16 Test Suites)
 
-Run the internal CTest test suite covering bitstream writers, CABAC/CAVLC entropy, motion estimation kernels, dynamic governor, VA-API entrypoints, timeout recovery, and runtime CPU backends:
+Run the internal CTest test suite covering bitstream writers, CABAC/CAVLC entropy, motion estimation kernels, dynamic governor, VA-API entrypoints, partial slice compaction, timeout recovery, and runtime CPU backends:
 
 ```bash
 cd approach1-compute-encoder
@@ -46,22 +46,23 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 ```
 
-All 15 test suites pass cleanly headless:
+All 16 test suites pass cleanly headless:
 1. `BitstreamTest`
 2. `CavlcUnitTest`
 3. `VaApiDriverTest`
 4. `SyncSurfaceTimeoutTest` (`BC250_GPU_TIMEOUT_MS=1` `vaSyncSurface()` settle & bitstream regression)
-5. `EncodeBitstreamTest`
-6. `HevcEncodeBitstreamTest`
-7. `CpuSimdMeTest`
-8. `DynamicGovernorTest`
-9. `CabacRoundtripTest`
-10. `McUnitTest`
-11. `IntraPredUnitTest`
-12. `HevcTransformUnitTest`
-13. `HevcMcUnitTest` (8-bit & 10-bit HEVC SIMD motion compensation and saturating residual addition)
-14. `X264BackendTest` (libx264 dynamic dlopen probing, profiles, rate control, and preset selection)
-15. `X265BackendTest` (libx265 dynamic dlopen probing, single-frame zero latency contract, 10-bit P010, and dynamic bitrate reconfiguration)
+5. `PartialSliceTest` (H.264 & HEVC `VA_SLICE_DATA_FLAG_BEGIN/MIDDLE/END` reassembly and malformed-sequence rejection)
+6. `EncodeBitstreamTest`
+7. `HevcEncodeBitstreamTest`
+8. `CpuSimdMeTest`
+9. `DynamicGovernorTest`
+10. `CabacRoundtripTest`
+11. `McUnitTest`
+12. `IntraPredUnitTest`
+13. `HevcTransformUnitTest`
+14. `HevcMcUnitTest` (8-bit & 10-bit HEVC SIMD motion compensation and saturating residual addition)
+15. `X264BackendTest` (libx264 dynamic dlopen probing, profiles, rate control, and preset selection)
+16. `X265BackendTest` (libx265 dynamic dlopen probing, single-frame zero latency contract, 10-bit P010, and dynamic bitrate reconfiguration)
 
 ## 4. Official ITU JCT-VC HEVC Conformance Harness
 
