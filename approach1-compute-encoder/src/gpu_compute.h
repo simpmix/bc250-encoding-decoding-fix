@@ -485,7 +485,8 @@ int gpu_compute_export_nv12_dmabuf(gpu_context_t *ctx, gpu_memory_t memory, int 
 int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
                                     int dma_buf_fd,
                                     int width, int height, int format,
-                                    uint32_t stride, uint32_t offset,
+                                    uint32_t y_pitch, uint32_t uv_pitch,
+                                    uint32_t uv_offset, uint32_t data_size,
                                     gpu_image_t *image, gpu_memory_t *memory);
 
 /* Explicit GPU-side wait for whatever wrote into `memory` last, through

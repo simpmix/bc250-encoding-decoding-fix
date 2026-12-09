@@ -572,11 +572,15 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
                 bc250_surface *surf = &data->surfaces[i];
                 memset(surf, 0, sizeof(*surf));
                 int fd = (int)ext_bufs->buffers[allocated];
-                uint32_t stride = ext_bufs->pitches[0];
-                uint32_t offset = (ext_bufs->num_planes > 1) ? ext_bufs->offsets[1] : 0;
+                if (ext_bufs->num_planes != 2 || ext_bufs->offsets[0] != 0 ||
+                    ext_bufs->pitches[0] == 0 || ext_bufs->pitches[1] == 0) {
+                    break;
+                }
 
                 if (gpu_compute_import_dmabuf_image(&data->gpu, fd, width, height, gpu_format,
-                                                    stride, offset, &surf->image, &surf->memory) != 0) {
+                                                    ext_bufs->pitches[0], ext_bufs->pitches[1],
+                                                    ext_bufs->offsets[1], ext_bufs->data_size,
+                                                    &surf->image, &surf->memory) != 0) {
                     memset(surf, 0, sizeof(*surf));
                     break;
                 }
