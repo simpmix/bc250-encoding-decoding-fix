@@ -276,6 +276,10 @@ void h264_encoder_set_icq_quality(h264_encoder_t *encoder, int quality);
 /* Whether H.264 goes through libx264 - see encoder_x264.h. */
 bool h264_encoder_uses_x264(const h264_encoder_t *encoder);
 
+/* Diagnostic / unit-test accessors for rate-control bias and fallback threshold. */
+int h264_encoder_get_qp_bias(const h264_encoder_t *encoder);
+uint32_t h264_encoder_get_x264_fallback_percent(void);
+
 void h264_encoder_destroy(h264_encoder_t *encoder);
 
 /**

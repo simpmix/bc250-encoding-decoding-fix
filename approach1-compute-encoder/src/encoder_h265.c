@@ -70,6 +70,7 @@
 #include "hevc_intra.h"
 #include "hevc_inter.h"
 #include "telemetry.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -742,10 +743,20 @@ hevc_encoder_t *hevc_encoder_create_depth(bc250_gpu_context_t *gpu_ctx,
     {
         const char *e = getenv("BC250_HEVC_THREADS");
         if (!e || !*e) e = getenv("BC250_MAX_CPU_THREADS");
-        int n = e && *e ? atoi(e) : (int)sysconf(_SC_NPROCESSORS_ONLN);
+        bool valid_override = false;
+        int n = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        if (e && *e) {
+            char *end = NULL;
+            errno = 0;
+            long parsed = strtol(e, &end, 10);
+            if (errno == 0 && end != e && *end == '\0' && parsed >= 1) {
+                n = (parsed > WORKER_POOL_MAX_THREADS) ? WORKER_POOL_MAX_THREADS : (int)parsed;
+                valid_override = true;
+            }
+        }
         if (n < 1) n = 1;
         if (n > WORKER_POOL_MAX_THREADS) n = WORKER_POOL_MAX_THREADS;
-        if (!e || !*e) {
+        if (!valid_override) {
             /* Measured on the BC-250's 12-thread Zen 2 APU: at 1080p60 four
              * wavefront workers are fastest and use the least total CPU, but
              * above 1080p the wider row-dependency graph has enough useful

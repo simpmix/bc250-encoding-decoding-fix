@@ -326,7 +326,7 @@ for RES in $RESOLUTIONS; do
         REF_RC=$?
         set -e
         if [ $REF_RC -eq 0 ] && [ -s "$REF_ENCODED" ]; then
-            REF_SECONDS=$(grep -m1 '^real ' "$REF_TIME_LOG" | awk '{print $2}')
+            REF_SECONDS=$(grep -m1 '^real ' "$REF_TIME_LOG" | awk '{print $2}' | tr ',' '.')
             REF_FPS=$(awk -v f="$FRAMES" -v t="$REF_SECONDS" 'BEGIN{ if (t>0) printf "%.3f", f/t; else print "nan" }')
             echo -e "  libx264 ${LIBX264_PRESET}: ${REF_FPS} fps (${REF_SECONDS}s for ${FRAMES} frames)"
             echo "libx264_${TAG}_fps=${REF_FPS}" >> "$SUMMARY_FILE"

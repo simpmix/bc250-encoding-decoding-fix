@@ -11,6 +11,7 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1827,6 +1828,33 @@ static bool is_steam_caller(void)
 #endif
 }
 
+static bool parse_env_long(const char *name, long min_val, long max_val, long *out)
+{
+    const char *env = getenv(name);
+    if (!env || !*env) return false;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || v < min_val || v > max_val)
+        return false;
+    *out = v;
+    return true;
+}
+
+static void reset_x264_fallback_tracking(h264_encoder_t *encoder, bool reset_streak)
+{
+#ifdef BC250_HAVE_X264
+    if (!encoder) return;
+    if (reset_streak) encoder->x264_fallback_streak = 0;
+    encoder->x264_fallback_window_bits = 0;
+    encoder->x264_fallback_window_target = 0;
+    encoder->x264_fallback_window_frames = 0;
+#else
+    (void)encoder;
+    (void)reset_streak;
+#endif
+}
+
 h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
                                     uint32_t width, uint32_t height,
                                     uint32_t fps, uint32_t bitrate,
@@ -1978,10 +2006,9 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
      * disable this for content-specific measurements. */
     encoder->rc.qp_bias = 12;
     {
-        const char *bias_env = getenv("BC250_H264_RC_QP_BIAS");
-        if (bias_env && *bias_env) {
-            int bias = atoi(bias_env);
-            if (bias >= -12 && bias <= 24) encoder->rc.qp_bias = bias;
+        long bias = 0;
+        if (parse_env_long("BC250_H264_RC_QP_BIAS", -12, 24, &bias)) {
+            encoder->rc.qp_bias = (int)bias;
         }
     }
     rc_init(&encoder->rc, RC_LOW_LATENCY, bitrate, (double)encoder->fps, width, height);
@@ -2120,6 +2147,7 @@ void h264_encoder_set_bitrate(h264_encoder_t *encoder, uint32_t bitrate_bps) {
      * change." */
     if (encoder && bitrate_bps > 0 && bitrate_bps != encoder->rc.target_bitrate) {
         rc_update_bitrate(&encoder->rc, bitrate_bps, encoder->width, encoder->height);
+        reset_x264_fallback_tracking(encoder, true);
     }
 }
 
@@ -2223,6 +2251,7 @@ void h264_encoder_set_fps(h264_encoder_t *encoder, uint32_t fps) {
         rc_init(&encoder->rc, encoder->rc.mode, encoder->rc.target_bitrate,
                 (double)fps, encoder->width, encoder->height);
         dynamic_governor_set_framerate(&encoder->governor, (double)fps);
+        reset_x264_fallback_tracking(encoder, true);
     }
 }
 
@@ -2245,6 +2274,7 @@ void h264_encoder_set_rc_mode(h264_encoder_t *encoder, rc_mode_t mode) {
         if (encoder->rc.buffer_size < 1000) encoder->rc.buffer_size = 1000;
         encoder->rc.buffer_fullness = encoder->rc.buffer_size / 2;
         encoder->rc.error_integral = 0;
+        reset_x264_fallback_tracking(encoder, true);
     }
 }
 
@@ -2320,19 +2350,37 @@ bool h264_encoder_uses_x264(const h264_encoder_t *encoder) {
 #endif
 }
 
-#ifdef BC250_HAVE_X264
 /* Sustained-overshoot fallback threshold, in percent of the requested rate.
  * 103% is deliberately tight: strict CBR consumers normally care about a few
  * percent, and filler makes the measured stream unable to average below the
  * target whenever real coded frames undershoot it. */
 static uint32_t h264_x264_fallback_percent(void)
 {
-    const char *env = getenv("BC250_H264_X264_FALLBACK_PERCENT");
-    if (env && *env) {
-        int v = atoi(env);
-        if (v >= 101 && v <= 200) return (uint32_t)v;
+    long v = 0;
+    if (parse_env_long("BC250_H264_X264_FALLBACK_PERCENT", 101, 200, &v)) {
+        return (uint32_t)v;
     }
     return 103;
+}
+
+int h264_encoder_get_qp_bias(const h264_encoder_t *encoder)
+{
+    return encoder ? encoder->rc.qp_bias : 0;
+}
+
+uint32_t h264_encoder_get_x264_fallback_percent(void)
+{
+    return h264_x264_fallback_percent();
+}
+
+#ifdef BC250_HAVE_X264
+static bool h264_bits_exceed_percent(uint64_t measured_bits, uint64_t target_bits, uint32_t percent)
+{
+    if (target_bits == 0) return false;
+    if (measured_bits <= UINT64_MAX / 100ULL && target_bits <= UINT64_MAX / (uint64_t)percent) {
+        return measured_bits * 100ULL > target_bits * (uint64_t)percent;
+    }
+    return ((long double)measured_bits * 100.0L) > ((long double)target_bits * (long double)percent);
 }
 #endif
 
@@ -3710,7 +3758,7 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
         const uint64_t real_bits = (uint64_t)real_coded_bytes * 8;
         const uint32_t fallback_percent = h264_x264_fallback_percent();
         const bool saturated = !is_idr && qp >= encoder->rc.qp_max;
-        const bool excessive = real_bits * 100 > target_bits * fallback_percent;
+        const bool excessive = h264_bits_exceed_percent(real_bits, target_bits, fallback_percent);
         /* Low bitrates fail fast through the QP-saturation path above. A
          * separate slower path below catches targets the controller could in
          * principle reach but persistently fails to track in real scenes. */
@@ -3732,11 +3780,10 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
         uint64_t window_bits = 0, window_target = 0;
         uint32_t window_frames = 0;
         const uint64_t emitted_bits = (uint64_t)total_written * 8;
+        const uint32_t fps = encoder->fps > 0 ? encoder->fps : 30;
         if (!activate) {
-            if (encoder->frame_count < encoder->fps) {
-                encoder->x264_fallback_window_bits = 0;
-                encoder->x264_fallback_window_target = 0;
-                encoder->x264_fallback_window_frames = 0;
+            if (encoder->frame_count < fps) {
+                reset_x264_fallback_tracking(encoder, false);
             } else {
                 /* Unlike the rate controller's feedback input, this trigger
                  * intentionally uses post-filler emitted bits. Filler really
@@ -3747,14 +3794,12 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
                 encoder->x264_fallback_window_bits += emitted_bits;
                 encoder->x264_fallback_window_target += target_bits;
                 encoder->x264_fallback_window_frames++;
-                if (encoder->x264_fallback_window_frames >= encoder->fps) {
+                if (encoder->x264_fallback_window_frames >= fps) {
                     window_bits = encoder->x264_fallback_window_bits;
                     window_target = encoder->x264_fallback_window_target;
                     window_frames = encoder->x264_fallback_window_frames;
-                    activate = window_bits * 100 > window_target * fallback_percent;
-                    encoder->x264_fallback_window_bits = 0;
-                    encoder->x264_fallback_window_target = 0;
-                    encoder->x264_fallback_window_frames = 0;
+                    activate = h264_bits_exceed_percent(window_bits, window_target, fallback_percent);
+                    reset_x264_fallback_tracking(encoder, false);
                 }
             }
         }
