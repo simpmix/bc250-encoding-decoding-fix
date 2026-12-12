@@ -560,29 +560,29 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
      * BC250_ENABLE_DMABUF_IMPORT=1. */
     const char *dmabuf_optin = getenv("BC250_ENABLE_DMABUF_IMPORT");
     if (ext_bufs && ext_bufs->buffers && ext_bufs->num_buffers >= num_surfaces &&
+        width > 0 && height > 0 &&
+        width <= BC250_MAX_WIDTH && height <= BC250_MAX_HEIGHT &&
         dmabuf_optin && strcmp(dmabuf_optin, "1") == 0) {
         bc250_driver_data *data = get_driver_data(ctx);
         if (!data) return VA_STATUS_ERROR_INVALID_CONTEXT;
         DRIVER_LOCK(data);
 
         const int gpu_format = (format == VA_RT_FORMAT_YUV420_10) ? GPU_IMAGE_P010 : GPU_IMAGE_NV12;
+        uint32_t expected_fourcc = (gpu_format == GPU_IMAGE_P010) ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+        bool valid_ext_layout =
+            ext_bufs->width == width && ext_bufs->height == height &&
+            ext_bufs->pixel_format == expected_fourcc && ext_bufs->data_size > 0 &&
+            ext_bufs->num_planes == 2 && ext_bufs->offsets[0] == 0 &&
+            (ext_bufs->flags & VA_SURFACE_EXTBUF_DESC_ENABLE_TILING) == 0 &&
+            (width & 1) == 0 && (height & 1) == 0;
+
         unsigned int allocated = 0;
-        for (VASurfaceID i = 1; i < MAX_SURFACES && allocated < num_surfaces; i++) {
+        for (VASurfaceID i = 1; i < MAX_SURFACES && allocated < num_surfaces && valid_ext_layout; i++) {
             if (!data->surfaces[i].allocated) {
                 bc250_surface *surf = &data->surfaces[i];
                 memset(surf, 0, sizeof(*surf));
                 int fd = (int)ext_bufs->buffers[allocated];
-                uint32_t bytes_per_sample = (gpu_format == GPU_IMAGE_P010) ? 2u : 1u;
-                uint32_t min_pitch = (uint32_t)width * bytes_per_sample;
-                uint32_t expected_fourcc = (gpu_format == GPU_IMAGE_P010) ? VA_FOURCC_P010 : VA_FOURCC_NV12;
-                if (fd < 0 || ext_bufs->width != width || ext_bufs->height != height ||
-                    ext_bufs->pixel_format != expected_fourcc || ext_bufs->data_size == 0 ||
-                    ext_bufs->num_planes != 2 || ext_bufs->offsets[0] != 0 ||
-                    ext_bufs->pitches[0] < min_pitch || ext_bufs->pitches[1] < min_pitch ||
-                    (ext_bufs->flags & VA_SURFACE_EXTBUF_DESC_ENABLE_TILING) != 0 ||
-                    (width & 1) != 0 || (height & 1) != 0) {
-                    break;
-                }
+                if (fd < 0) break;
 
                 if (gpu_compute_import_dmabuf_image(&data->gpu, fd, width, height, gpu_format,
                                                     ext_bufs->pitches[0], ext_bufs->pitches[1],

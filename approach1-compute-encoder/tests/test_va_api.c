@@ -423,11 +423,21 @@ int main(void) {
     EXPECT_DMABUF_IMPORT_REJECTED();
     extbuf.flags = 0;
 
+    extbuf.offsets[1] = extbuf.pitches[0] * 540u;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.offsets[1] = good_uv_offset;
+
+    extbuf.data_size = good_uv_offset + extbuf.pitches[1] * 270u;
+    EXPECT_DMABUF_IMPORT_REJECTED();
+    extbuf.data_size = good_data_size;
+
 #undef EXPECT_DMABUF_IMPORT_REJECTED
 
     /* A DMA-BUF whose UV plane is separated by a different amount of padding
      * must use the explicit DRM-modifier path. Strict legacy linear import
      * cannot represent this layout even though every row pitch is valid. */
+    bc250_driver_data *dmabuf_drv = (bc250_driver_data *)ctx.pDriverData;
+    if (dmabuf_drv->gpu.have_drm_format_modifier) {
     VASurfaceID tall_surface = VA_INVALID_ID;
     status = ctx.vtable->vaCreateSurfaces(&ctx, 1920, 1088, VA_RT_FORMAT_YUV420, 1, &tall_surface);
     assert(status == VA_STATUS_SUCCESS);
@@ -472,7 +482,6 @@ int main(void) {
     status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 1920, 1080,
                                            &foreign_surface, 1, import_attribs, 2);
     assert(status == VA_STATUS_SUCCESS);
-    bc250_driver_data *dmabuf_drv = (bc250_driver_data *)ctx.pDriverData;
     assert(dmabuf_drv->surfaces[foreign_surface].image.uses_drm_format_modifier);
 
     status = ctx.vtable->vaGetImage(&ctx, foreign_surface, 0, 0, 1920, 1080, image2.image_id);
@@ -618,6 +627,9 @@ int main(void) {
     ctx.vtable->vaDestroySurfaces(&ctx, &tall10, 1);
     close(p10_desc.objects[0].fd);
     printf("[PASS] DMA-BUF explicit foreign UV-offset P010 layout and GPU read verified\n");
+    } else {
+        printf("[SKIP] DMA-BUF explicit foreign layout tests (VK_EXT_image_drm_format_modifier unavailable)\n");
+    }
 
     close(prime_desc.objects[0].fd);
     unsetenv("BC250_ENABLE_DMABUF_IMPORT");

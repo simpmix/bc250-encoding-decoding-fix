@@ -2248,7 +2248,10 @@ static int gpu_compute_try_import_dmabuf_image(gpu_context_t *ctx,
     };
 
     VkResult result = vkCreateImage(ctx->device, &y_info, NULL, &image->y_plane);
-    if (result != VK_SUCCESS) return -1;
+    if (result != VK_SUCCESS) {
+        gpu_compute_clear_import_failure(ctx, image, memory);
+        return -1;
+    }
 
     VkImageCreateInfo uv_info = y_info;
     uv_info.pNext = &uv_ext_image_info;
@@ -2376,8 +2379,26 @@ int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
                                     uint32_t uv_offset, uint32_t data_size,
                                     gpu_image_t *image, gpu_memory_t *memory)
 {
-    if (!ctx || dma_buf_fd < 0 || width <= 0 || height <= 0 || !image || !memory) return -1;
+    if (!ctx || dma_buf_fd < 0 || width <= 0 || height <= 0 ||
+        (width & 1) != 0 || (height & 1) != 0 || !image || !memory) {
+        return -1;
+    }
     if (!ctx->get_memory_fd_khr) return -1;
+    if (format != GPU_IMAGE_NV12 && format != GPU_IMAGE_P010) return -1;
+
+    const uint64_t bytes_per_sample = (format == GPU_IMAGE_P010) ? 2ULL : 1ULL;
+    const uint64_t min_pitch = (uint64_t)width * bytes_per_sample;
+    if (y_pitch == 0 || uv_pitch == 0 ||
+        (uint64_t)y_pitch < min_pitch || (uint64_t)uv_pitch < min_pitch) {
+        return -1;
+    }
+    const uint64_t y_plane_bytes = (uint64_t)y_pitch * (uint64_t)height;
+    const uint64_t uv_plane_bytes = (uint64_t)uv_pitch * (uint64_t)(height / 2);
+    if ((uint64_t)uv_offset < y_plane_bytes ||
+        (uint64_t)uv_offset > (uint64_t)data_size ||
+        uv_plane_bytes > (uint64_t)data_size - (uint64_t)uv_offset) {
+        return -1;
+    }
 
     const VkFormat vk_y = (format == GPU_IMAGE_P010) ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
     const VkFormat vk_uv = (format == GPU_IMAGE_P010) ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM;
