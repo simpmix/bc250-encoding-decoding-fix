@@ -96,7 +96,7 @@ static void test_intra16_dc_transpose(void) {
 static void test_rate_control_cqp_and_vbr(void) {
     printf("[test_encode] Testing Rate Control CQP and VBR modes...\n");
 
-    rate_control_t rc;
+    rate_control_t rc = {0};
     rc_init(&rc, RC_CQP, 5000000, 60.0, 1920, 1080);
     rc.current_qp = 23;
     assert(rc_get_frame_qp(&rc, 0) == 23);
@@ -115,7 +115,7 @@ static void test_rate_control_cqp_and_vbr(void) {
     assert(qp2 >= qp1);
 
     /* Test nominal drain: rc_update_stats drains exactly target_bits_per_frame for recording */
-    rate_control_t rc_cbr;
+    rate_control_t rc_cbr = {0};
     rc_init(&rc_cbr, RC_CBR, 6000000, 60.0, 1920, 1080);
     assert(rc_cbr.target_bits_per_frame == 100000);
     int64_t initial_fullness = rc_cbr.buffer_fullness;
@@ -138,7 +138,7 @@ static void test_rate_control_cqp_and_vbr(void) {
 static void test_rate_control_low_latency_and_jitter(void) {
     printf("[test_encode] Testing Low-Latency Rate Control, Jitter Smoothing, and Sudden Drop Adaptation...\n");
 
-    rate_control_t rc;
+    rate_control_t rc = {0};
     /* In RC_LOW_LATENCY mode, jitter smoothing is enabled by default */
     rc_init(&rc, RC_LOW_LATENCY, 10000000, 60.0, 1920, 1080);
     assert(rc.jitter_smoothing_enabled == 1);
@@ -165,7 +165,7 @@ static void test_rate_control_low_latency_and_jitter(void) {
     assert(rc.jitter_burst_cap_bits > 0);
 
     /* Test jitter smoothing EMA filter on large frame burst */
-    rate_control_t rc_jitter;
+    rate_control_t rc_jitter = {0};
     rc_init(&rc_jitter, RC_LOW_LATENCY, 6000000, 60.0, 1920, 1080);
     uint32_t target_bits = rc_jitter.target_bits_per_frame; /* 100000 */
     int base_qp = rc_get_frame_qp(&rc_jitter, 0);
@@ -181,7 +181,7 @@ static void test_rate_control_low_latency_and_jitter(void) {
     assert(smoothed_qp >= base_qp);
 
     /* Test resolution preservation in rc_notify_network_congestion for 720p */
-    rate_control_t rc_720p;
+    rate_control_t rc_720p = {0};
     rc_init(&rc_720p, RC_LOW_LATENCY, 10000000, 60.0, 1280, 720);
     int base_720p_initial = rc_720p.base_qp;
     /* Congestion drop 50% */

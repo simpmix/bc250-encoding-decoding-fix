@@ -451,7 +451,7 @@ static void test_rate_control_pacing(void)
 {
     printf("[TEST] Testing rate control adaptive frame pacing...\n");
 
-    rate_control_t rc;
+    rate_control_t rc = {0};
     rc_init(&rc, RC_LOW_LATENCY, 10000000, 60.0, 1920, 1080);
 
     assert(rc.pacing.pacing_enabled == 1);
@@ -482,7 +482,7 @@ static void test_rate_control_jitter_and_burst(void)
 {
     printf("[TEST] Testing rate control jitter smoothing & congestion response...\n");
 
-    rate_control_t rc;
+    rate_control_t rc = {0};
     rc_init(&rc, RC_LOW_LATENCY, 10000000, 60.0, 1920, 1080);
     assert(rc.jitter_smoothing_enabled == 1);
 
@@ -503,7 +503,7 @@ static void test_rate_control_motion_masking(void)
 {
     printf("[TEST] Testing perceptual temporal motion masking...\n");
 
-    rate_control_t rc;
+    rate_control_t rc = {0};
     rc_init(&rc, RC_CBR, 10000000, 60.0, 1920, 1080);
     int initial_qp = rc.current_qp;
 
