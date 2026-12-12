@@ -578,7 +578,9 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
                 if (fd < 0 || ext_bufs->width != width || ext_bufs->height != height ||
                     ext_bufs->pixel_format != expected_fourcc || ext_bufs->data_size == 0 ||
                     ext_bufs->num_planes != 2 || ext_bufs->offsets[0] != 0 ||
-                    ext_bufs->pitches[0] < min_pitch || ext_bufs->pitches[1] < min_pitch) {
+                    ext_bufs->pitches[0] < min_pitch || ext_bufs->pitches[1] < min_pitch ||
+                    (ext_bufs->flags & VA_SURFACE_EXTBUF_DESC_ENABLE_TILING) != 0 ||
+                    (width & 1) != 0 || (height & 1) != 0) {
                     break;
                 }
 
