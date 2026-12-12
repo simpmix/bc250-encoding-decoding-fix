@@ -253,6 +253,17 @@ struct h264_encoder {
      * compute pipeline above stays allocated either way: encode_raw() and
      * BC250_H264_BACKEND=compute still use it. */
     h264_x264_t *x264;
+    /* Optional rate-control fallback for the compute/hybrid backend. Kept
+     * separate from `x264` because that pointer alone means the caller
+     * selected the CPU backend outright; this one is activated only after
+     * the compute backend demonstrates at QP max that it cannot reach the
+     * requested bitrate. */
+    h264_x264_t *x264_fallback;
+    bool x264_fallback_active;
+    uint32_t x264_fallback_streak;
+    uint64_t x264_fallback_window_bits;
+    uint64_t x264_fallback_window_target;
+    uint32_t x264_fallback_window_frames;
     uint8_t *x264_y, *x264_uv;      /* the surface, read back as NV12 */
     size_t x264_cap;
 #endif
@@ -1957,6 +1968,22 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
      * to treat RC_LOW_LATENCY as CBR-intent-compatible too, since it is
      * still fundamentally a bitrate-target mode, just tuned for faster
      * reaction, not an opt-out of hitting the target the way real VBR is. */
+    /* The corrected compute encoder is much less compressive than the old
+     * shared H.264/HEVC QP model assumed: measured fixed-QP output at
+     * 1080p60 puts 5-10 Mbps close to QP 34-38, while the inherited model
+     * starts in the low/mid 20s. That mismatch does not eventually prevent
+     * convergence, but it guarantees a large first-GOP bitrate overshoot.
+     * Start conservatively high; CBR filler hides undershoot, while nothing
+     * can remove an initial overshoot. BC250_H264_RC_QP_BIAS can tune or
+     * disable this for content-specific measurements. */
+    encoder->rc.qp_bias = 12;
+    {
+        const char *bias_env = getenv("BC250_H264_RC_QP_BIAS");
+        if (bias_env && *bias_env) {
+            int bias = atoi(bias_env);
+            if (bias >= -12 && bias <= 24) encoder->rc.qp_bias = bias;
+        }
+    }
     rc_init(&encoder->rc, RC_LOW_LATENCY, bitrate, (double)encoder->fps, width, height);
     encoder->last_frame_sad = 0;
     encoder->qp_hint_applied = -1; /* no explicit QP hint applied yet - see h264_encoder_set_qp() */
@@ -2035,6 +2062,18 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
     /* Compute/Hybrid GPU+CPU backend */
     const char *be = getenv("BC250_H264_BACKEND");
     bool gpu_only = be && strcmp(be, "gpu") == 0;
+#ifdef BC250_HAVE_X264
+    /* Keep a dormant x264 encoder available for rate-control failure in the
+     * hybrid backend. "gpu" is the strict opt-out: it explicitly disables the
+     * governor/offload path, so it should not silently grow a full CPU encoder
+     * either. BC250_H264_X264_FALLBACK=0 disables the fallback for the other
+     * hybrid modes. */
+    const char *fb = getenv("BC250_H264_X264_FALLBACK");
+    const char *force_qp = getenv("BC250_FORCE_QP");
+    if (!gpu_only && !(force_qp && *force_qp) &&
+        (!fb || (strcmp(fb, "0") != 0 && strcmp(fb, "false") != 0)))
+        encoder->x264_fallback = h264_x264_create();
+#endif
     if (gpu_only) {
         encoder->governor.enabled = false;
         encoder->governor.cpu_offload_enabled = false;
@@ -2274,12 +2313,28 @@ void h264_encoder_set_icq_quality(h264_encoder_t *encoder, int quality) {
 
 bool h264_encoder_uses_x264(const h264_encoder_t *encoder) {
 #ifdef BC250_HAVE_X264
-    return encoder && encoder->x264;
+    return encoder && (encoder->x264 || encoder->x264_fallback_active);
 #else
     (void)encoder;
     return false;
 #endif
 }
+
+#ifdef BC250_HAVE_X264
+/* Sustained-overshoot fallback threshold, in percent of the requested rate.
+ * 103% is deliberately tight: strict CBR consumers normally care about a few
+ * percent, and filler makes the measured stream unable to average below the
+ * target whenever real coded frames undershoot it. */
+static uint32_t h264_x264_fallback_percent(void)
+{
+    const char *env = getenv("BC250_H264_X264_FALLBACK_PERCENT");
+    if (env && *env) {
+        int v = atoi(env);
+        if (v >= 101 && v <= 200) return (uint32_t)v;
+    }
+    return 103;
+}
+#endif
 
 /* Choose frame type and QP and put this frame's GPU work in flight without
  * waiting for it. See h264_encoder_submit_frame()'s header doc for why the
@@ -2543,7 +2598,9 @@ static int encode_frame_x264(h264_encoder_t *encoder, bc250_gpu_context_t *gpu_c
     const bool idr = encoder->force_idr || encoder->resync_idr;
     encoder->force_idr = false;
     encoder->resync_idr = false;
-    int n = h264_x264_encode(encoder->x264, &cfg,
+    h264_x264_t *x264 = encoder->x264 ? encoder->x264 : encoder->x264_fallback;
+    if (!x264) return -1;
+    int n = h264_x264_encode(x264, &cfg,
                              encoder->x264_y, (int)w, encoder->x264_uv, (int)w,
                              idr, cfg.rc_mode == RC_CQP ? encoder->rc.current_qp : 0,
                              output_buf, output_size);
@@ -2560,7 +2617,7 @@ int h264_encoder_encode_frame_ext(h264_encoder_t *encoder,
 {
     if (!encoder || !output_buf) return -1;
 #ifdef BC250_HAVE_X264
-    if (encoder->x264)
+    if (encoder->x264 || encoder->x264_fallback_active)
         return encode_frame_x264(encoder, gpu_ctx, input_surface, input_memory,
                                  output_buf, output_size);
 #endif
@@ -3635,6 +3692,86 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
 
     /* Real coded bits only - see the maybe_append_filler() comment above. */
     rc_update_stats(&encoder->rc, (int)(real_coded_bytes * 8));
+
+#ifdef BC250_HAVE_X264
+    /* Rate-control reachability fallback. At low bitrates the compute
+     * backend can hit H.264's hard QP ceiling (51) while its real coded bits
+     * still exceed the per-frame budget; filler can pad upward, but nothing
+     * can remove already-coded residual bits. When that condition persists,
+     * switch permanently to the already-present libx264 backend at the next
+     * frame boundary and force an IDR so decoder/reference state restarts
+     * cleanly. The switch is permanent because the two encoders maintain
+     * independent reference state; flipping back and forth would either
+     * corrupt prediction or spend keyframes faster than it saves bits. */
+    if (encoder->x264_fallback && !encoder->x264_fallback_active &&
+        encoder->rc.mode != RC_CQP && encoder->icq_quality <= 0 &&
+        encoder->rc.target_bits_per_frame > 0) {
+        const uint64_t target_bits = encoder->rc.target_bits_per_frame;
+        const uint64_t real_bits = (uint64_t)real_coded_bytes * 8;
+        const uint32_t fallback_percent = h264_x264_fallback_percent();
+        const bool saturated = !is_idr && qp >= encoder->rc.qp_max;
+        const bool excessive = real_bits * 100 > target_bits * fallback_percent;
+        /* Low bitrates fail fast through the QP-saturation path above. A
+         * separate slower path below catches targets the controller could in
+         * principle reach but persistently fails to track in real scenes. */
+        bool activate = false;
+        if (saturated && excessive) {
+            if (encoder->x264_fallback_streak < UINT32_MAX)
+                encoder->x264_fallback_streak++;
+            activate = encoder->x264_fallback_streak >= 24;
+        } else {
+            encoder->x264_fallback_streak = 0;
+        }
+
+        /* Average-rate window. The frame-size EMA is not a valid trigger for
+         * ordinary CBR overshoot: complex frames alternate with padded simple
+         * frames, so the EMA can dip below threshold even while the one-second
+         * average remains high. Measure complete one-second windows instead.
+         * The first second is a settling window; with the corrected startup
+         * QP bias it is no longer dominated by the old huge first-GOP error. */
+        uint64_t window_bits = 0, window_target = 0;
+        uint32_t window_frames = 0;
+        const uint64_t emitted_bits = (uint64_t)total_written * 8;
+        if (!activate) {
+            if (encoder->frame_count < encoder->fps) {
+                encoder->x264_fallback_window_bits = 0;
+                encoder->x264_fallback_window_target = 0;
+                encoder->x264_fallback_window_frames = 0;
+            } else {
+                /* Unlike the rate controller's feedback input, this trigger
+                 * intentionally uses post-filler emitted bits. Filler really
+                 * is transmitted to the client, and measuring only entropy
+                 * bits misses the asymmetric overshoot created when simple
+                 * frames are padded up to target while complex frames exceed
+                 * it. */
+                encoder->x264_fallback_window_bits += emitted_bits;
+                encoder->x264_fallback_window_target += target_bits;
+                encoder->x264_fallback_window_frames++;
+                if (encoder->x264_fallback_window_frames >= encoder->fps) {
+                    window_bits = encoder->x264_fallback_window_bits;
+                    window_target = encoder->x264_fallback_window_target;
+                    window_frames = encoder->x264_fallback_window_frames;
+                    activate = window_bits * 100 > window_target * fallback_percent;
+                    encoder->x264_fallback_window_bits = 0;
+                    encoder->x264_fallback_window_target = 0;
+                    encoder->x264_fallback_window_frames = 0;
+                }
+            }
+        }
+
+        if (activate) {
+            encoder->x264_fallback_active = true;
+            encoder->force_idr = true;
+            fprintf(stderr, "[bc250-h264] compute backend cannot track %u bps at QP %d "
+                            "(%llu bits vs target %llu over %u frames); switching to x264 CPU backend\n",
+                    encoder->rc.target_bitrate, qp,
+                    (unsigned long long)(window_bits ? window_bits : real_bits),
+                    (unsigned long long)(window_target ? window_target : target_bits),
+                    window_frames ? window_frames : encoder->x264_fallback_streak);
+        }
+    }
+#endif
+
     manage_dpb(encoder, encoder->frame_num, encoder->poc);
 
     encoder->frame_num++;
@@ -4009,6 +4146,7 @@ void h264_encoder_destroy(h264_encoder_t *encoder)
 #ifdef BC250_HAVE_X264
     if (encoder) {
         h264_x264_destroy(encoder->x264);
+        h264_x264_destroy(encoder->x264_fallback);
         free(encoder->x264_y);
         free(encoder->x264_uv);
     }

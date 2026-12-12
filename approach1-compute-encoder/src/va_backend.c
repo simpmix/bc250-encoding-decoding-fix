@@ -1771,6 +1771,14 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
 
         int written = -1;
         gpu_compute_debug_dump_real_input(&data->gpu, &surf->image, surf->memory, surf->width, surf->height);
+        /* The x264 rate-control fallback can become active while one compute
+         * frame is still pending in the pipeline. Drain that pending frame
+         * before taking the synchronous x264 path; otherwise the final compute
+         * frame would never be emitted and the fallback switch would drop a
+         * frame at the transition. */
+        if (c->h264_enc && c->has_pending_frame && h264_encoder_uses_x264(c->h264_enc)) {
+            bc250_finish_pending_frame(data, c);
+        }
         if (c->h264_enc && bc250_pipeline_enabled() && !h264_encoder_uses_x264(c->h264_enc)) {
             /* Pipelined: submit THIS frame's GPU work first, then finish the
              * PREVIOUS frame on the CPU. */

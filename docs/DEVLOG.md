@@ -4634,3 +4634,116 @@ enter the new compaction path.
 * Removed fixed-array pointer `-Waddress` warnings in `bc250_CreateSurfaces2()` (`va_backend.c`).
 * Expanded [`approach1-compute-encoder/tests/test_va_api.c`](../approach1-compute-encoder/tests/test_va_api.c) (`(size=1, num_elements=1024)` coded-buffer normalization and `vaBufferSetNumElements` capacity enforcement) and [`approach1-compute-encoder/tests/test_partial_slices.c`](../approach1-compute-encoder/tests/test_partial_slices.c) (mixed `ALL`+partial slices, zero-byte `END` continuations, unterminated/nested `BEGIN`, orphan `END`, invalid flag, and HEVC orphan continuation rejection).
 * Updated [`README.md`](../README.md), [`docs/testing-guide.md`](../docs/testing-guide.md) (16 CTest suites), [`docs/release_notes_v0.5.8.md`](./release_notes_v0.5.8.md), and synchronized packaging manifests and tools to `v0.5.8`.
+
+## 48. H.264 rate-control reachability fallback and HEVC worker-count tuning
+
+### 48.1 H.264 low-bitrate failure mode
+
+Post-fix validation showed that the H.264 compute backend has a real
+reachability floor at low bitrates: at 1080p60, even sustained QP 51 produced
+roughly 2.5–3 Mbps on high-detail synthetic content, so a 1 Mbps target was
+not reachable by any further quantizer increase. Filler NALUs can pad upward
+toward CBR, but cannot remove residual bits already coded. Real noisy scenes
+can hit the same wall at higher targets.
+
+### 48.2 Fallback policy
+
+The compute/hybrid backend now keeps a dormant libx264 encoder available when
+libx264 is present. If real pre-filler coded bits remain above 1.25x target
+for 24 consecutive frames while QP is saturated at `qp_max`, or the post-
+settling recent-frame EMA remains above 1.25x target for 30 consecutive
+frames, the backend permanently switches to x264 and forces an IDR at the
+transition. The switch is permanent because the two encoders have independent
+reference state; alternating them would corrupt prediction or require frequent
+IDRs. The pipelined VA path drains the final in-flight compute frame before
+entering the synchronous x264 path, so the transition does not drop a frame.
+
+The fallback is deliberately not used for explicit `BC250_H264_BACKEND=gpu`,
+CQP/forced-QP test runs, or ICQ quality mode. `BC250_H264_X264_FALLBACK=0`
+disables it otherwise.
+
+### 48.3 Validation
+
+On BC-250 hardware with the modified driver:
+
+- 1080p60 CBR 1 Mbps, 600 frames: fallback activated at QP 51; output was
+  decodable and all 600 frames were present in both normal and experimental
+  `BC250_PIPELINE=1` modes. Ten-second bitrate was ~1.13 Mbps overall, with
+  seconds 1–9 clustered around 0.95–1.11 Mbps after the startup transition;
+  the pre-fix result was ~2.99 Mbps.
+- 1080p60 CBR 5/10/20 Mbps matrices did not activate the fallback and were
+  unchanged at ~5.51/~10.92/~21.40 Mbps over ten seconds.
+- 1080p60 high-noise CBR 6 Mbps activated the fallback and remained
+  decodable. Random noise cannot actually be compressed to every arbitrary
+  target, but x264 reduced the post-transition rate substantially compared
+  with the compute backend's initial QP-51 output.
+- Forced-QP high-entropy regression coverage still stays on the compute
+  backend and produced a large valid stream: the fallback no longer defeats
+  `BC250_FORCE_QP` test coverage.
+- Full CTest suite: 16/16 passing.
+
+### 48.4 HEVC worker-count default
+
+HEVC entropy worker creation now caps the *default* worker count at four
+instead of one worker per logical processor. Explicit
+`BC250_HEVC_THREADS`/`BC250_MAX_CPU_THREADS` values are still honored. At
+1920x1080 on the 12-thread BC-250 APU, four workers repeatedly produced the
+same bitstream with lower total CPU and equal or better throughput than 8/12
+workers; a final validation encode reached ~94.7 fps with ~7.1 CPU-seconds
+over a 1.9-second wall-clock encode and exact 10 Mbps container rate.
+
+## 49. Strict 6 Mbps-class CBR tracking and resolution-adaptive HEVC workers
+
+### 49.1 Startup QP calibration
+
+Fixed-QP measurements on the corrected H.264 compute encoder showed that the
+shared legacy bitrate→QP model was far too optimistic for 1080p60 content:
+the model started 5–10 Mbps targets in the low/mid 20s, while measured
+testsrc2 output near those rates required approximately QP 34–38. The
+feedback loop eventually corrected this, but only after a large opening-GOP
+overshoot. H.264 compute now applies a conservative codec-specific
+`rc.qp_bias` of +12 (`BC250_H264_RC_QP_BIAS` can override it). This biases
+toward temporary underuse rather than unrecoverable opening overshoot; CBR
+filler can pad undershoot, but cannot remove excess coded bits.
+
+### 49.2 Emitted-bitrate fallback trigger
+
+The first sustained-overshoot trigger used the recent frame-size EMA and
+pre-filler entropy bits. Neither represented the user-visible CBR failure:
+complex frames alternate with padded simple frames, so the EMA repeatedly
+drops below threshold even while the one-second container rate is high; and
+filler bytes are really emitted even though they must not be fed back into
+the QP controller. The fallback now measures complete one-second windows of
+post-filler emitted bits after a one-second settling period. If emitted bits
+exceed 103% of target (`BC250_H264_X264_FALLBACK_PERCENT`, range 101–200),
+it uses the same permanent IDR-safe x264 fallback. QP-51 saturation remains a
+separate fast path because it indicates bitrate unreachability independent of
+padding.
+
+### 49.3 Strict-target validation
+
+With the corrected build on BC-250 hardware, 1080p60 `testsrc2` CBR results
+were:
+
+- 1 Mbps target: ~1.107 Mbps over 10 s, fallback active;
+- 5 Mbps target: ~5.136 Mbps over 10 s, fallback active;
+- 6 Mbps target: ~6.174 Mbps over 10 s, inside the requested 6–6.2 Mbps band;
+- 10 Mbps target: ~10.243 Mbps over 10 s, fallback active;
+- 20 Mbps target: ~20.503 Mbps over 10 s, fallback not required.
+
+A 60-second 6 Mbps validation measured **6.053783 Mbps**, decoded cleanly,
+and activated the fallback as expected. All matrix outputs decoded cleanly.
+The forced-QP high-entropy regression still correctly disables the fallback
+and produced a valid large stream. Full CTest remained 16/16 green.
+
+### 49.4 HEVC worker scaling measurements
+
+Higher-resolution validation showed that a fixed four-worker HEVC default is
+not optimal everywhere. At 1440p60, four workers reached ~51.6 fps while
+eight reached ~66.3 fps; twelve did not improve further and consumed more
+CPU. At 4K30, eight workers were slightly faster than four (~27.6 vs ~26.6
+fps), again with twelve adding cost without throughput. HEVC therefore now
+uses a resolution-adaptive default cap: four workers at or below 1080p, eight
+above 1080p, with explicit `BC250_HEVC_THREADS` and
+`BC250_MAX_CPU_THREADS` overrides still honored. Final default smoke tests
+reached ~61.4 fps at 1440p60 and ~27.2 fps at 4K30, both with clean decode.

@@ -23,6 +23,7 @@ typedef struct {
     uint32_t max_bitrate;
     int qp_min;
     int qp_max;
+    int qp_bias;             /* Codec-specific conservative startup bias; not reset by rc_init() */
 
     /* Buffer model variables */
     double framerate;
