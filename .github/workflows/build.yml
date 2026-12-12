@@ -16,7 +16,7 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Install build dependencies
       run: |
@@ -201,14 +201,14 @@ jobs:
         cd ..
 
     - name: Upload Build Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: bc250-driver-linux-x86_64
         path: bc250-driver-linux-x86_64.tar.gz
 
     - name: Publish GitHub Release (Tags only)
       if: startsWith(github.ref, 'refs/tags/v')
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         files: bc250-driver-linux-x86_64.tar.gz
       env:
@@ -229,7 +229,7 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Install 32-bit build dependencies
       run: |
@@ -321,7 +321,7 @@ jobs:
         tar -czvf ../bc250-driver-linux-i386.tar.gz bc250-driver-i386/
 
     - name: Upload 32-bit Build Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: bc250-driver-linux-i386
         path: bc250-driver-linux-i386.tar.gz
@@ -338,7 +338,7 @@ jobs:
     needs: build
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Set permissions
       run: chmod +x packaging/build.sh packaging/verify.sh packaging/common/60-bc250-vaapi
@@ -350,7 +350,7 @@ jobs:
       run: ./packaging/verify.sh debian
 
     - name: Upload Debian Package (.deb)
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: bc250-vaapi-debian
         path: packaging/out/*.deb
