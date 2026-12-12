@@ -125,7 +125,9 @@ install -Dpm 0755 packaging/common/60-bc250-vaapi \
 - Size VAEncCodedBufferType backing stores for worst-case high-entropy frames with multi-element and overflow guards
 - Reassemble partial VA_SLICE_DATA_FLAG_BEGIN/MIDDLE/END slice deliveries in H.264 and HEVC decode
 - Enforce allocation capacity bounds in vaBufferSetNumElements() and resolve -Waddress warnings
-- Add PartialSliceTest and expanded VA-API coded-buffer/compaction integration tests
+- Add H.264 compute-to-x264 rate-control reachability fallback, startup QP bias, strict env parsing, and adaptive HEVC worker defaults
+- Harden opt-in DMA-BUF linear plane validation and add VK_EXT_image_drm_format_modifier foreign layout support
+- Add PartialSliceTest, RateControlFallbackTest, and expanded VA-API/DMA-BUF integration tests
 
 * Mon Dec 07 2026 BC-250 Project Contributors <support@bc250.org> - 1:0.5.7-1
 - Bit-exact ITU-T H.264 deblocking filter (chroma filtering, strong bS=4, MB raster order)
