@@ -308,6 +308,7 @@ typedef struct bc250_gpu_context {
      * creation via vkGetDeviceProcAddr() - see gpu_compute_export_nv12_dmabuf().
      * NULL if the device extension wasn't available (callers must check). */
     PFN_vkGetMemoryFdKHR get_memory_fd_khr;
+    PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_properties_khr;
 
     /* VK_KHR_external_semaphore_fd's vkImportSemaphoreFdKHR, resolved once at
      * device creation the same way as get_memory_fd_khr above. Lets this
@@ -485,7 +486,8 @@ int gpu_compute_export_nv12_dmabuf(gpu_context_t *ctx, gpu_memory_t memory, int 
 int gpu_compute_import_dmabuf_image(gpu_context_t *ctx,
                                     int dma_buf_fd,
                                     int width, int height, int format,
-                                    uint32_t stride, uint32_t offset,
+                                    uint32_t y_pitch, uint32_t uv_pitch,
+                                    uint32_t uv_offset, uint32_t data_size,
                                     gpu_image_t *image, gpu_memory_t *memory);
 
 /* Explicit GPU-side wait for whatever wrote into `memory` last, through
