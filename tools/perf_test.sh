@@ -202,7 +202,7 @@ for RES in $RESOLUTIONS; do
         continue
     fi
 
-    REAL_SECONDS=$(grep -m1 '^real ' "$TIME_LOG" | awk '{print $2}')
+    REAL_SECONDS=$(grep -m1 '^real ' "$TIME_LOG" | awk '{print $2}' | tr ',' '.')
     ENCODED_BYTES=$(wc -c < "$ENCODED")
     FPS=$(awk -v f="$FRAMES" -v t="$REAL_SECONDS" 'BEGIN{ if (t>0) printf "%.3f", f/t; else print "nan" }')
     REALTIME_MARGIN=$(awk -v fps="$FPS" -v target="$FRAMERATE" 'BEGIN{ printf "%.3f", fps/target }')
