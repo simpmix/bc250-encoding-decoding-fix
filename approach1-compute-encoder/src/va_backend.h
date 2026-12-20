@@ -230,6 +230,7 @@ struct bc250_context {
         int has_seq;
         int has_pic;
         int has_slice;
+        unsigned int rc_target_percentage;
     } hevc_state;
 };
 

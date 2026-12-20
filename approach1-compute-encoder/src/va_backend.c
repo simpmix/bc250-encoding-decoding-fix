@@ -42,6 +42,21 @@ extern char *program_invocation_short_name;
 #define BC250_MAX_DECODE_SIDE 16384
 #define BC250_MAX_DECODE_SAMPLES 35651584
 
+static int parse_cqp_env(void)
+{
+    const char *cqp_env = getenv("BC250_CQP");
+    if (!cqp_env) return 0;
+    while (*cqp_env == ' ' || *cqp_env == '\t') cqp_env++;
+    if (*cqp_env == '\0') return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(cqp_env, &end, 10);
+    if (end == cqp_env || errno != 0) return 0;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0' || v < 1 || v > 51) return 0;
+    return (int)v;
+}
+
 /* Only the HEVC decoder has been taken there - the conformance suite has
  * pictures up to 8440 samples on a side. The H.264 one has not, so it
  * keeps the old limit until something proves it. */
@@ -1245,7 +1260,8 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
         VAEncMiscParameterRateControl *prc = (VAEncMiscParameterRateControl *)pmisc->data;
         unsigned int pct = prc->target_percentage;
         if (pct == 0 || pct > 100) pct = 100;
-        c->h264_state.rc_target_percentage = pct;
+        if (c->h264_enc) c->h264_state.rc_target_percentage = pct;
+        if (c->hevc_enc) c->hevc_state.rc_target_percentage = pct;
     }
 
     /* A decode context takes a different set of buffers entirely, and
@@ -1340,10 +1356,11 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                         h264_encoder_set_gop_size(c->h264_enc, seq->intra_period);
                     }
                     if (seq->time_scale > 0 && seq->num_units_in_tick > 0) {
-                        uint32_t fps = seq->time_scale / (2 * seq->num_units_in_tick);
-                        if (fps > 0) {
-                            h264_encoder_set_fps(c->h264_enc, fps);
-                        }
+                        uint64_t den = (uint64_t)seq->num_units_in_tick * 2u;
+                        uint64_t fps = ((uint64_t)seq->time_scale + den / 2u) / den;
+                        if (fps == 0) fps = 1;
+                        if (fps > 1000u) fps = 1000u;
+                        h264_encoder_set_fps(c->h264_enc, (uint32_t)fps);
                     }
                     /* SPS frame-cropping window: ffmpeg aligns context height to 16 (1080->1088).
                      * Pass sequence crop offsets so the stream carries true display dimensions. */
@@ -1382,13 +1399,14 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                         hevc_encoder_set_gop_size(c->hevc_enc, seq->intra_period);
                     }
                     if (seq->vui_time_scale > 0 && seq->vui_num_units_in_tick > 0) {
-                        uint32_t fps = seq->vui_time_scale / seq->vui_num_units_in_tick;
-                        if (fps > 0) {
-                            hevc_encoder_set_fps(c->hevc_enc, fps);
-                        }
+                        uint64_t den = (uint64_t)seq->vui_num_units_in_tick;
+                        uint64_t fps = ((uint64_t)seq->vui_time_scale + den / 2u) / den;
+                        if (fps == 0) fps = 1;
+                        if (fps > 1000u) fps = 1000u;
+                        hevc_encoder_set_fps(c->hevc_enc, (uint32_t)fps);
                     }
                     if (seq->bits_per_second > 0) {
-                        unsigned int pct = c->h264_state.rc_target_percentage;
+                        unsigned int pct = c->hevc_state.rc_target_percentage;
                         if (pct == 0 || pct > 100) pct = 100;
                         uint32_t seq_target = (uint32_t)(((uint64_t)seq->bits_per_second * pct) / 100);
                         if (seq_target == 0) seq_target = seq->bits_per_second;
@@ -1413,11 +1431,8 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                     if (pic->pic_fields.bits.idr_pic_flag) {
                         h264_encoder_force_idr(c->h264_enc);
                     }
-                    int qp = 0;
-                    const char *cqp_env = getenv("BC250_CQP");
-                    if (cqp_env && *cqp_env) {
-                        qp = atoi(cqp_env);
-                    } else if (h264_encoder_get_rc_mode(c->h264_enc) == RC_CQP) {
+                    int qp = parse_cqp_env();
+                    if (qp == 0 && h264_encoder_get_rc_mode(c->h264_enc) == RC_CQP) {
                         qp = pic->pic_init_qp;
                     }
                     if (qp > 0) {
@@ -1431,11 +1446,8 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                     if (pic->pic_fields.bits.idr_pic_flag || pic->nal_unit_type == 19 || pic->nal_unit_type == 20) {
                         hevc_encoder_set_force_idr(c->hevc_enc);
                     }
-                    int qp = 0;
-                    const char *cqp_env = getenv("BC250_CQP");
-                    if (cqp_env && *cqp_env) {
-                        qp = atoi(cqp_env);
-                    } else if (hevc_encoder_get_rc_mode(c->hevc_enc) == RC_CQP) {
+                    int qp = parse_cqp_env();
+                    if (qp == 0 && hevc_encoder_get_rc_mode(c->hevc_enc) == RC_CQP) {
                         qp = pic->pic_init_qp;
                     }
                     if (qp > 0) {
@@ -1459,7 +1471,8 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                         }
                         unsigned int pct = rc->target_percentage;
                         if (pct == 0 || pct > 100) pct = 100;
-                        c->h264_state.rc_target_percentage = pct;
+                        if (c->h264_enc) c->h264_state.rc_target_percentage = pct;
+                        if (c->hevc_enc) c->hevc_state.rc_target_percentage = pct;
                         uint32_t target_bps = (uint32_t)(((uint64_t)rc->bits_per_second * pct) / 100);
                         if (target_bps == 0) target_bps = rc->bits_per_second;
 
@@ -1581,8 +1594,12 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                 break;
             case VAEncPackedHeaderDataBufferType: {
                 size_t packed_size = (size_t)b->size * b->num_elements;
-                if (c->h264_enc && c->last_packed_header_type == VAEncPackedHeaderSequence && b->data && packed_size > 0)
-                    h264_encoder_set_video_signal_from_sps(c->h264_enc, (const uint8_t *)b->data, packed_size);
+                if (c->last_packed_header_type == VAEncPackedHeaderSequence && b->data && packed_size > 0) {
+                    if (c->h264_enc)
+                        h264_encoder_set_video_signal_from_sps(c->h264_enc, (const uint8_t *)b->data, packed_size);
+                    else if (c->hevc_enc)
+                        hevc_encoder_set_video_signal_from_sps(c->hevc_enc, (const uint8_t *)b->data, packed_size);
+                }
                 c->last_packed_header_type = 0;
                 break;
             }
