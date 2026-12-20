@@ -1,3 +1,15 @@
+bc250-vaapi (0.5.9-1) unstable; urgency=medium
+
+  * Telemetry Protocol v3 with zero-allocation latency percentiles (p95/p99/max), codec/backend/bitrate/bytes metadata, O_NOFOLLOW shm hardening, JSON escaping, --csv output, and --watch sparklines.
+  * H.264 x264/fallback SPS VUI colourimetry forwarding, opt-in intra-refresh, and live v3 telemetry; fixed missing Intra16x16DCLevel block in raw IDR path (fixes FFmpeg MB 1 0 decode error).
+  * End-to-end HEVC/HDR10 SPS VUI colourimetry parsing and emission (Main and Main 10), x265 thread-pool enforcement via x265_param_parse (libx265 3.x and 4.x compatible), strict CBR/HRD, VA_RC_ICQ CRF forwarding, AVX2 NV12/P010 chroma de-interleave, and fit_to_surface()/P010 safety guards.
+  * CPU SIMD motion estimation edge-bounds fix (prevents 15 KB heap over-read on unpadded 1080p), AVX2/SSE2 half-pel SAD deduplication, mv_cost comparison fix, and strtok_r thread safety.
+  * Dynamic Governor hardening (strict strtol/strtod, NaN guard, deadline_misses/peak_latency_ms), VA backend HEVC rc_target_percentage isolation, NTSC framerate rounding in SeqParam/MiscParam, and centralized bc250_env.h replacing duplicated atoi() helpers.
+  * Added TelemetryStatsTest (18 CTest suites), expanded X264/X265/Governor/CPU SIMD ME/HEVC VUI/Encode regression tests, bc250_stats CI smoke check, and strict zero-stderr FFmpeg oracle.
+  * Synchronize packaging and versioning to 0.5.9.
+
+ -- BC-250 Project Contributors <support@bc250.org>  Sun, 20 Dec 2026 11:25:00 +0530
+
 bc250-vaapi (0.5.8-1) unstable; urgency=medium
 
   * Size VAEncCodedBufferType backing stores for worst-case high-entropy frames with multi-element and 32-bit overflow guards.

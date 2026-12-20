@@ -4774,6 +4774,12 @@ reached ~61.4 fps at 1440p60 and ~27.2 fps at 4K30, both with clean decode.
 * **Root Cause** ([`encoder_h264.c`](../approach1-compute-encoder/src/encoder_h264.c)): `h264_encoder_encode_raw()` emitted `cavlc_write_mb_i16x16_header()` without the mandatory `Intra16x16DCLevel` CAVLC block (ITU-T H.264 7.3.5.3; required even when `cbp_luma == 0 && cbp_chroma == 0`), unlike both the CAVLC and CABAC fallbacks in `h264_encoder_encode_frame()`. Every IDR macroblock desynced by 1 bit, causing FFmpeg to log `[h264] error while decoding MB 1 0` twice per invocation (probing and decoding) while still exiting `0`.
 * **Fix & Strict Oracle** ([`encoder_h264.c`](../approach1-compute-encoder/src/encoder_h264.c), [`test_encode.c`](../approach1-compute-encoder/tests/test_encode.c), [`.github/workflows/build.yml`](../.github/workflows/build.yml)): Added `cavlc_write_4x4_block(&bs, zero16, 0)` after `cavlc_write_mb_i16x16_header()` in `h264_encoder_encode_raw()`, added `test_raw_idr_intra16_dc_block()` (verifying exact `+32`-byte IDR slice growth across 32 extra flat MBs), and tightened the CI FFmpeg oracle to fail on any non-empty `ffmpeg -v error` stderr output for both H.264 and HEVC decode checks.
 
+## 54. Centralized `bc250_env.h` Hardening & Release v0.5.9
+
+* **Shared Strict Env & Cmdline Helper** ([`bc250_env.h`](../approach1-compute-encoder/src/bc250_env.h)): Replaced five duplicated `atoi()`-based `get_cmdline_threads()` copies (`cpu_simd_me.c`, `encoder_x264.c`, `encoder_x265.c`, `encoder_h264.c`, `va_backend.c`) and unsafe `atoi()` env parses (`BC250_QP_MIN`, `BC250_FORCE_QP`, `BC250_CQP`, `BC250_HEVC_QP`, `BC250_HEVC_GOP`, `BC250_HEVC_SLICES`, `BC250_SLICES_PER_FRAME`, `BC250_MAX_CPU_THREADS`, `BC250_GPU_TIMEOUT_MS`, `BC250_HEVC_FRAMES`) with strict `strtol()` helpers and relaxed-atomic `/proc/self/cmdline` caching (`-193` net LOC across 12 files), notably preventing `BC250_GPU_TIMEOUT_MS=abc` from disabling live-streaming fence deadlines and `BC250_FORCE_QP=abc` from forcing QP `0`.
+* **Release v0.5.9 Synchronization**: Added invalid-env assertions to `EncodeBitstreamTest` and `HevcEncodeBitstreamTest`, bumped version manifests (`CMakeLists.txt`, `packaging/debian/changelog`, `packaging/fedora/bc250-vaapi.spec`, `packaging/arch/PKGBUILD`, `packaging/build.sh`, `audio-fix/dkms.conf`, banners/tools) to `0.5.9`, and authored [`docs/release_notes_v0.5.9.md`](./release_notes_v0.5.9.md).
+
+
 
 
 

@@ -16,7 +16,7 @@
 
 Name:           bc250-vaapi
 Epoch:          1
-Version:        0.5.8
+Version:        0.5.9
 Release:        1%{?dist}
 Summary:        VA-API video encoding and decoding for the AMD BC-250
 
@@ -121,6 +121,14 @@ install -Dpm 0755 packaging/common/60-bc250-vaapi \
 %{_prefix}/lib/systemd/user-environment-generators/60-bc250-vaapi
 
 %changelog
+* Sun Dec 20 2026 BC-250 Project Contributors <support@bc250.org> - 1:0.5.9-1
+- Add Telemetry Protocol v3 (p95/p99/max latency, codec/backend/bitrate, O_NOFOLLOW shm, --csv, --watch sparklines)
+- Add end-to-end HEVC/HDR10 SPS VUI colourimetry parsing/emission and H.264 x264 VUI + opt-in intra-refresh parity
+- Enforce libx265 thread pools via x265_param_parse (3.x/4.x compatible), strict CBR/HRD, VA_RC_ICQ CRF, AVX2 NV12/P010 de-interleave, and P010/fit_to_surface guards
+- Fix CPU SIMD ME unpadded 1080p heap over-read, add AVX2 half-pel SAD, fix half-pel mv_cost, and replace strtok with strtok_r
+- Fix missing Intra16x16DCLevel block in raw H.264 IDR path, isolate HEVC rc_target_percentage, and round NTSC SeqParam framerates
+- Centralize strict strtol env parsing and atomic cmdline thread parsing in bc250_env.h; add TelemetryStatsTest (18 CTest suites) and strict zero-stderr FFmpeg CI oracle
+
 * Wed Dec 09 2026 BC-250 Project Contributors <support@bc250.org> - 1:0.5.8-1
 - Size VAEncCodedBufferType backing stores for worst-case high-entropy frames with multi-element and overflow guards
 - Reassemble partial VA_SLICE_DATA_FLAG_BEGIN/MIDDLE/END slice deliveries in H.264 and HEVC decode

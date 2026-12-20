@@ -1,4 +1,4 @@
-/* bc250-encoding-decoding-fix v0.5.8 - https://github.com/simpmix/bc250-encoding-decoding-fix */
+/* bc250-encoding-decoding-fix v0.5.9 - https://github.com/simpmix/bc250-encoding-decoding-fix */
 /*
  * test_rate_control_fallback.c - Unit tests for H.264 startup QP bias,
  * strict env parsing, and compute-to-x264 fallback controls.

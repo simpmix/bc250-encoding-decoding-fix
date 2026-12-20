@@ -1,4 +1,4 @@
-/* bc250-encoding-decoding-fix v0.5.8 - https://github.com/simpmix/bc250-encoding-decoding-fix */
+/* bc250-encoding-decoding-fix v0.5.9 - https://github.com/simpmix/bc250-encoding-decoding-fix */
 /*
  * test_telemetry.c - Unit tests for Telemetry v3 ABI, rolling latency tracker,
  * truncated-file SIGBUS safety, legacy v2 compatibility, and seqlock concurrency.
