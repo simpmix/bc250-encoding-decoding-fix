@@ -31,6 +31,8 @@ static FILE *fopen_wb(const char *path)
     return f;
 }
 
+static void test_setenv(const char *name, const char *val);
+
 /*
  * Regression test for the Intra16x16 luma DC transpose bug fixed in commit
  * d95b840 ("fix(encoder): transpose Intra16x16 luma DC array before CAVLC -
