@@ -22,6 +22,8 @@
 
 #include "encoder_h265.h"
 #include "hevc_intra.h"
+#include "hevc_ps.h"
+#include "bitstream.h"
 
 /* Create the test's stream file 0600 and refuse a symbolic link at its name.
  * The fallback is /tmp, which anybody can write to: a link planted there with
@@ -530,6 +532,155 @@ static void test_hevc_gpu_flags_and_fallback(void) {
     printf("[test_hevc_encode] GPU flags & CPU fallback multi-frame OK.\n");
 }
 
+static size_t build_test_hevc_sps(uint8_t *out, size_t cap, int bit_depth,
+                                  bool extended_sar, uint8_t video_format,
+                                  bool full_range, uint8_t primaries,
+                                  uint8_t transfer, uint8_t matrix)
+{
+    uint8_t rbsp[256];
+    bitstream_t bs;
+    bs_init(&bs, rbsp, sizeof(rbsp));
+
+    bs_write_u(&bs, 4, 0);   /* sps_video_parameter_set_id */
+    bs_write_u(&bs, 3, 0);   /* sps_max_sub_layers_minus1 */
+    bs_write1(&bs, 1);       /* sps_temporal_id_nesting_flag */
+
+    /* Minimal profile_tier_level (88 + 8 bits) */
+    bs_write_u(&bs, 2, 0);   /* general_profile_space */
+    bs_write1(&bs, 0);       /* general_tier_flag */
+    bs_write_u(&bs, 5, bit_depth > 8 ? 2 : 1);
+    bs_write_u(&bs, 32, 1u << (31 - (bit_depth > 8 ? 2 : 1)));
+    bs_write1(&bs, 1);       /* general_progressive_source_flag */
+    bs_write_u(&bs, 31, 0);
+    bs_write_u(&bs, 16, 0);
+    bs_write_u(&bs, 8, 93);  /* general_level_idc */
+
+    bs_write_ue(&bs, 0);     /* sps_seq_parameter_set_id */
+    bs_write_ue(&bs, 1);     /* chroma_format_idc = 4:2:0 */
+    bs_write_ue(&bs, 64);    /* width */
+    bs_write_ue(&bs, 64);    /* height */
+    bs_write1(&bs, 0);       /* conformance_window_flag */
+    bs_write_ue(&bs, (uint32_t)(bit_depth - 8));
+    bs_write_ue(&bs, (uint32_t)(bit_depth - 8));
+    bs_write_ue(&bs, 4);     /* log2_max_pic_order_cnt_lsb_minus4 */
+    bs_write1(&bs, 1);       /* sps_sub_layer_ordering_info_present_flag */
+    bs_write_ue(&bs, 1);
+    bs_write_ue(&bs, 0);
+    bs_write_ue(&bs, 0);
+    bs_write_ue(&bs, 0);     /* min cb = 8 */
+    bs_write_ue(&bs, 1);     /* ctb = 16 */
+    bs_write_ue(&bs, 0);     /* min tb = 4 */
+    bs_write_ue(&bs, 0);     /* max tb = 4 */
+    bs_write_ue(&bs, 0);
+    bs_write_ue(&bs, 0);
+    bs_write1(&bs, 0);       /* scaling_list_enabled */
+    bs_write1(&bs, 0);       /* amp_enabled */
+    bs_write1(&bs, 0);       /* sao_enabled */
+    bs_write1(&bs, 0);       /* pcm_enabled */
+    bs_write_ue(&bs, 0);     /* num_short_term_ref_pic_sets */
+    bs_write1(&bs, 0);       /* long_term_ref_pics_present */
+    bs_write1(&bs, 0);       /* temporal_mvp */
+    bs_write1(&bs, 0);       /* strong_intra_smoothing */
+
+    bs_write1(&bs, 1);       /* vui_parameters_present_flag */
+    if (extended_sar) {
+        bs_write1(&bs, 1);   /* aspect_ratio_info_present_flag */
+        bs_write_u(&bs, 8, 255); /* EXTENDED_SAR */
+        bs_write_u(&bs, 16, 16);
+        bs_write_u(&bs, 16, 9);
+        bs_write1(&bs, 1);   /* overscan_info_present_flag */
+        bs_write1(&bs, 1);   /* overscan_appropriate_flag */
+    } else {
+        bs_write1(&bs, 0);
+        bs_write1(&bs, 0);
+    }
+    bs_write1(&bs, 1);       /* video_signal_type_present_flag */
+    bs_write_u(&bs, 3, video_format);
+    bs_write1(&bs, full_range ? 1 : 0);
+    bs_write1(&bs, 1);       /* colour_description_present_flag */
+    bs_write_u(&bs, 8, primaries);
+    bs_write_u(&bs, 8, transfer);
+    bs_write_u(&bs, 8, matrix);
+    bs_write1(&bs, 0); bs_write1(&bs, 0); bs_write1(&bs, 0);
+    bs_write1(&bs, 0); bs_write1(&bs, 0); bs_write1(&bs, 0); bs_write1(&bs, 0);
+    bs_write1(&bs, 0);       /* sps_extension_present_flag */
+    bs_rbsp_trailing_bits(&bs);
+
+    bitstream_t ob;
+    bs_init(&ob, out, cap);
+    bs_write_nal_header_hevc(&ob, HEVC_NAL_SPS);
+    size_t off = bs_bytes_written(&ob);
+    return off + bs_rbsp_to_ebsp(out + off, cap - off, rbsp, bs_bytes_written(&bs));
+}
+
+static void test_hevc_vui_roundtrip(void)
+{
+    printf("[test_hevc_encode] HEVC VUI / HDR10 colourimetry round-trip...\n");
+    const uint32_t w = 64, h = 64;
+    uint8_t sps_in[256], out[262144];
+    uint8_t y8[64 * 64], uv8[64 * 32];
+    uint16_t y10[64 * 64], uv10[64 * 32];
+    memset(y8, 128, sizeof(y8));
+    memset(uv8, 128, sizeof(uv8));
+    for (size_t i = 0; i < 64 * 64; i++) y10[i] = 512 << 6;
+    for (size_t i = 0; i < 64 * 32; i++) uv10[i] = 512 << 6;
+
+    /* Invalid/short buffers must fail safely */
+    hevc_sps_t parsed = {0};
+    assert(hevc_parse_sps_video_signal(NULL, 0, &parsed) == 0);
+    const uint8_t junk[] = { 0, 0, 1, 0x42, 0x01, 0x00 };
+    assert(hevc_parse_sps_video_signal(junk, sizeof(junk), &parsed) == 0);
+
+    /* 1. 8-bit Main: BT.709 full-range with EXTENDED_SAR + overscan in input SPS */
+    size_t n_sps = build_test_hevc_sps(sps_in, sizeof(sps_in), 8, true, 5, true, 1, 1, 1);
+    hevc_encoder_t *enc8 = hevc_encoder_create_depth(NULL, w, h, 30, 1000000, 8);
+    assert(enc8 != NULL);
+    hevc_encoder_set_gop_size(enc8, 30);
+    hevc_encoder_set_video_signal_from_sps(enc8, sps_in, n_sps);
+    int written = hevc_encoder_encode_raw(enc8, y8, (int)w, uv8, (int)w, out, sizeof(out));
+    assert(written > 0);
+    memset(&parsed, 0, sizeof(parsed));
+    assert(hevc_parse_sps_video_signal(out, (size_t)written, &parsed) == 1);
+    assert(parsed.video_format == 5 && parsed.video_full_range == true);
+    assert(parsed.colour_description_present == true);
+    assert(parsed.colour_primaries == 1 && parsed.transfer_characteristics == 1 && parsed.matrix_coeffs == 1);
+
+    /* Mid-GOP P-frame stays TRAIL_R */
+    written = hevc_encoder_encode_raw(enc8, y8, (int)w, uv8, (int)w, out, sizeof(out));
+    assert(written > 0);
+    int p_types[] = { 35, 1 };
+    assert(check_nal_sequence(out, (size_t)written, p_types, 2));
+
+    /* Updating VUI mid-GOP must force an IDR carrying the new SPS VUI */
+    n_sps = build_test_hevc_sps(sps_in, sizeof(sps_in), 8, false, 5, false, 9, 16, 9);
+    hevc_encoder_set_video_signal_from_sps(enc8, sps_in, n_sps);
+    written = hevc_encoder_encode_raw(enc8, y8, (int)w, uv8, (int)w, out, sizeof(out));
+    assert(written > 0);
+    int idr_types[] = { 35, 32, 33, 34, 19 };
+    assert(check_nal_sequence(out, (size_t)written, idr_types, 5));
+    memset(&parsed, 0, sizeof(parsed));
+    assert(hevc_parse_sps_video_signal(out, (size_t)written, &parsed) == 1);
+    assert(parsed.video_full_range == false);
+    assert(parsed.colour_primaries == 9 && parsed.transfer_characteristics == 16 && parsed.matrix_coeffs == 9);
+    hevc_encoder_destroy(enc8);
+
+    /* 2. 10-bit Main 10: HDR10 BT.2020 + PQ (9/16/9) */
+    n_sps = build_test_hevc_sps(sps_in, sizeof(sps_in), 10, false, 5, false, 9, 16, 9);
+    hevc_encoder_t *enc10 = hevc_encoder_create_depth(NULL, w, h, 30, 1000000, 10);
+    assert(enc10 != NULL);
+    hevc_encoder_set_video_signal_from_sps(enc10, sps_in, n_sps);
+    written = hevc_encoder_encode_raw(enc10, (const uint8_t *)y10, (int)(w * 2),
+                                      (const uint8_t *)uv10, (int)(w * 2), out, sizeof(out));
+    assert(written > 0);
+    memset(&parsed, 0, sizeof(parsed));
+    assert(hevc_parse_sps_video_signal(out, (size_t)written, &parsed) == 1);
+    assert(parsed.video_full_range == false);
+    assert(parsed.colour_primaries == 9 && parsed.transfer_characteristics == 16 && parsed.matrix_coeffs == 9);
+    hevc_encoder_destroy(enc10);
+
+    printf("[test_hevc_encode] HEVC VUI / HDR10 colourimetry round-trip OK.\n");
+}
+
 int main(void) {
     test_transform_round_trip();
     test_mpm_derivation();
@@ -540,6 +691,7 @@ int main(void) {
     test_transform_round_trip_10();
     test_main10_stream();
     test_hevc_gpu_flags_and_fallback();
+    test_hevc_vui_roundtrip();
 
     printf("[test_hevc_encode] ALL HEVC BITSTREAM STRUCTURE TESTS PASSED!\n");
     return 0;

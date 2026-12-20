@@ -220,7 +220,113 @@ static void test_sad_equivalence_with_scalar(void)
         }
     }
 
-    printf("  âœ“ SIMD (AVX2/SSE2) vs scalar equivalence verified!\n");
+    printf("  ✓ SIMD (AVX2/SSE2) vs scalar equivalence verified!\n");
+
+    /* Randomized blocks across unaligned/odd strides */
+    uint8_t rand_a[16 * 64];
+    uint8_t rand_b[16 * 64];
+    uint32_t rng = 0x12345678u;
+    for (int i = 0; i < 16 * 64; i++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        rand_a[i] = (uint8_t)(rng & 0xFFu);
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        rand_b[i] = (uint8_t)(rng & 0xFFu);
+    }
+    const int strides[] = { 16, 20, 33, 48, 64 };
+    for (size_t s = 0; s < sizeof(strides) / sizeof(strides[0]); s++) {
+        int st = strides[s];
+        uint32_t ref_sad = 0;
+        for (int r = 0; r < 16; r++) {
+            for (int c = 0; c < 16; c++) {
+                int d = (int)rand_a[r * st + c] - (int)rand_b[r * st + c];
+                ref_sad += (uint32_t)(d < 0 ? -d : d);
+            }
+        }
+        assert(cpu_simd_sad_16x16(rand_a, st, rand_b, st) == ref_sad);
+    }
+    printf("  ✓ Randomized stride SIMD SAD equivalence verified!\n");
+}
+
+static void test_unpadded_1080p_and_invalid_dims(void)
+{
+    printf("[TEST] Testing unpadded 1920x1080 edge bounds & invalid dims...\n");
+
+    const uint32_t w = 1920, h = 1080;
+    const uint32_t w_mbs = (w + 15) / 16; /* 120 */
+    const uint32_t h_mbs = (h + 15) / 16; /* 68 (68 * 16 = 1088 > 1080) */
+    uint8_t *src = calloc(1, (size_t)w * h);
+    uint8_t *ref = calloc(1, (size_t)w * h);
+    gpu_mv_t *mvs = calloc((size_t)w_mbs * h_mbs, sizeof(gpu_mv_t));
+    assert(src && ref && mvs);
+
+    /* Fill bottom valid rows with non-zero bytes and sentinel MVs on row 67 */
+    memset(src + (size_t)(h - 16) * w, 0xA5, (size_t)16 * w);
+    memset(ref + (size_t)(h - 16) * w, 0x5A, (size_t)16 * w);
+    for (uint32_t mbx = 0; mbx < w_mbs; mbx++) {
+        gpu_mv_t *m = &mvs[(h_mbs - 1) * w_mbs + mbx];
+        m->mvx = 99; m->mvy = 99; m->sad = 9999;
+    }
+
+    cpu_simd_me_config_t cfg;
+    cpu_simd_me_config_init(&cfg, w, h);
+    cfg.num_threads = 2;
+    assert(cpu_simd_me_search_frame(src, (int)w, ref, (int)w, w, h, mvs, &cfg) == 0);
+    for (uint32_t mbx = 0; mbx < w_mbs; mbx++) {
+        gpu_mv_t *m = &mvs[(h_mbs - 1) * w_mbs + mbx];
+        assert(m->mvx == 0 && m->mvy == 0 && m->sad == 0);
+    }
+
+    /* Zero dimensions must fail cleanly */
+    assert(cpu_simd_me_search_frame(src, (int)w, ref, (int)w, 0, h, mvs, &cfg) == -1);
+    assert(cpu_simd_me_search_frame(src, (int)w, ref, (int)w, w, 0, mvs, &cfg) == -1);
+
+    free(src);
+    free(ref);
+    free(mvs);
+    printf("  ✓ Unpadded 1920x1080 edge bounds verified!\n");
+}
+
+static void test_hpel_shift_refinement(void)
+{
+    printf("[TEST] Testing half-pel refinement (+2 qpel shift)...\n");
+
+    const int w = 64, h = 64, pitch = 64;
+    uint8_t *ref = calloc(1, (size_t)w * h);
+    uint8_t *cur = calloc(1, (size_t)w * h);
+    gpu_mv_t *mvs = calloc(16, sizeof(gpu_mv_t));
+    assert(ref && cur && mvs);
+
+    memset(ref, 128, (size_t)w * h);
+    memset(cur, 128, (size_t)w * h);
+
+    /* Asymmetric 2-wide step wave: dx=0 gives SAD 1280 (in (512, 3000)),
+     * integer dx=+/-1 gives cost 1285, half-pel dx=+0.5 (qx=+2) gives SAD 0. */
+    for (int y = 14; y < 34; y++) {
+        for (int x = 14; x < 36; x++) {
+            ref[y * pitch + x] = (((x - 16) & 3) < 2) ? 120 : 140;
+        }
+    }
+    for (int y = 16; y < 32; y++) {
+        for (int x = 16; x < 32; x++) {
+            cur[y * pitch + x] = (uint8_t)(((uint32_t)ref[y * pitch + x] +
+                                            (uint32_t)ref[y * pitch + x + 1] + 1u) >> 1);
+        }
+    }
+
+    cpu_simd_me_config_t cfg;
+    cpu_simd_me_config_init(&cfg, w, h);
+    cfg.search_radius = 4;
+    cfg.num_threads = 1;
+    assert(cpu_simd_me_search_frame(cur, pitch, ref, pitch, w, h, mvs, &cfg) == 0);
+
+    gpu_mv_t mb11 = mvs[1 * 4 + 1];
+    printf("  Half-pel test mb(1,1): mvx=%d, mvy=%d, sad=%u\n", mb11.mvx, mb11.mvy, mb11.sad);
+    assert(mb11.mvx == 2 && mb11.mvy == 0 && mb11.sad == 0);
+
+    free(ref);
+    free(cur);
+    free(mvs);
+    printf("  ✓ Half-pel refinement verified!\n");
 }
 
 static void test_cpu_affinity_config(void)
@@ -244,6 +350,21 @@ static void test_cpu_affinity_config(void)
     int rc = cpu_simd_me_search_frame(cur, 16, ref, 16, 16, 16, &mv, &cfg);
     assert(rc == 0);
 
+#if defined(__linux__)
+    /* Strict env parsing: invalid core tokens must not silently map to core 0 */
+    setenv("BC250_CPU_CORES", "abc", 1);
+    setenv("BC250_CPU_THREADS", "xyz", 1);
+    cpu_simd_me_config_init(&cfg, 64, 64);
+    assert(cfg.core_ids[0] == -1 && cfg.core_ids[1] == -1);
+    assert(cfg.num_threads >= 1 && cfg.num_threads <= 16);
+
+    setenv("BC250_CPU_CORES", "abc,999, 5 , 7", 1);
+    cpu_simd_me_config_init(&cfg, 64, 64);
+    assert(cfg.core_ids[0] == 5 && cfg.core_ids[1] == 7);
+    unsetenv("BC250_CPU_CORES");
+    unsetenv("BC250_CPU_THREADS");
+#endif
+
     printf("  ✓ CPU core pinning affinity configuration verified!\n");
 }
 
@@ -257,6 +378,8 @@ int main(void)
     test_sad_equivalence_with_scalar();
     test_motion_search();
     test_spatial_predictor_and_boundaries();
+    test_unpadded_1080p_and_invalid_dims();
+    test_hpel_shift_refinement();
     test_cpu_affinity_config();
 
     printf("\nALL CPU SIMD MOTION ESTIMATION TESTS PASSED!\n");
