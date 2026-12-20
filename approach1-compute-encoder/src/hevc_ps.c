@@ -351,8 +351,33 @@ int hevc_ps_read_sps(hevc_sps_t *out, const uint8_t *rbsp, size_t n)
 
     s.temporal_mvp_enabled = br_read1(&br) != 0;
     s.strong_intra_smoothing = br_read1(&br) != 0;
-    /* Everything after this - VUI and the extensions - changes nothing
-     * about how a picture decodes, so it is where reading stops. */
+
+    /* VUI parameters (Rec. ITU-T H.265 E.2.1): parse colourimetry/range so
+     * callers can preserve BT.709 / full-range / HDR10 BT.2020+PQ metadata. */
+    s.vui_present = br_read1(&br) != 0;
+    if (s.vui_present) {
+        if (br_read1(&br)) {                    /* aspect_ratio_info_present_flag */
+            if (br_read(&br, 8) == 255)         /* EXTENDED_SAR */
+                br_skip(&br, 32);               /* sar_width (16) + sar_height (16) */
+        }
+        if (br_read1(&br))                      /* overscan_info_present_flag */
+            br_skip(&br, 1);                    /* overscan_appropriate_flag */
+        s.video_signal_type_present = br_read1(&br) != 0;
+        if (s.video_signal_type_present) {
+            s.video_format = (uint8_t)br_read(&br, 3);
+            s.video_full_range = br_read1(&br) != 0;
+            s.colour_description_present = br_read1(&br) != 0;
+            if (s.colour_description_present) {
+                s.colour_primaries = (uint8_t)br_read(&br, 8);
+                s.transfer_characteristics = (uint8_t)br_read(&br, 8);
+                s.matrix_coeffs = (uint8_t)br_read(&br, 8);
+            } else {
+                s.colour_primaries = 2;
+                s.transfer_characteristics = 2;
+                s.matrix_coeffs = 2;
+            }
+        }
+    }
 
     if (br_overrun(&br)) return PS_TRUNCATED;
 
@@ -761,4 +786,57 @@ tail:
     s.data_bit_offset = br.bitpos;
     *out = s;
     return PS_OK;
+}
+
+int hevc_parse_sps_video_signal(const uint8_t *data, size_t size, hevc_sps_t *sps)
+{
+    if (!data || !sps || size < 6) return 0;
+
+    size_t start = 0;
+    bool found = false;
+    for (size_t i = 0; i + 4 < size; i++) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            int nal_type = (data[i + 3] >> 1) & 0x3f;
+            if (nal_type == HEVC_NAL_SPS) {
+                start = i + 3;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found || start + 2 >= size) return 0;
+
+    /* Preserve the 2-byte HEVC NAL header (hevc_ps_read_sps skips it) and
+     * remove emulation-prevention bytes up to the next Annex-B start code. */
+    uint8_t rbsp[512];
+    size_t n = 0;
+    rbsp[n++] = data[start];
+    rbsp[n++] = data[start + 1];
+    int zeros = 0;
+    for (size_t i = start + 2; i < size && n < sizeof(rbsp); i++) {
+        if (zeros >= 2 && data[i] == 3) { zeros = 0; continue; }
+        if (zeros >= 2 && data[i] <= 1) {
+            if (data[i] == 1 && n >= 4 && rbsp[n - 1] == 0 && rbsp[n - 2] == 0) {
+                n -= 2;
+                while (n > 2 && rbsp[n - 1] == 0) n--;
+            }
+            break;
+        }
+        zeros = (data[i] == 0) ? zeros + 1 : 0;
+        rbsp[n++] = data[i];
+    }
+
+    hevc_sps_t parsed;
+    if (hevc_ps_read_sps(&parsed, rbsp, n) != PS_OK) return 0;
+    if (!parsed.vui_present || !parsed.video_signal_type_present) return 0;
+
+    sps->vui_present = true;
+    sps->video_signal_type_present = true;
+    sps->video_format = parsed.video_format;
+    sps->video_full_range = parsed.video_full_range;
+    sps->colour_description_present = parsed.colour_description_present;
+    sps->colour_primaries = parsed.colour_primaries;
+    sps->transfer_characteristics = parsed.transfer_characteristics;
+    sps->matrix_coeffs = parsed.matrix_coeffs;
+    return 1;
 }

@@ -108,6 +108,16 @@ typedef struct {
 
     bool temporal_mvp_enabled, strong_intra_smoothing;
 
+    /* VUI video signal type / colourimetry (Rec. ITU-T H.265 E.2.1). */
+    bool vui_present;
+    bool video_signal_type_present;
+    uint8_t video_format;
+    bool video_full_range;
+    bool colour_description_present;
+    uint8_t colour_primaries;
+    uint8_t transfer_characteristics;
+    uint8_t matrix_coeffs;
+
     /* Derived, because everything downstream wants them. */
     int ctb_size, ctb_width, ctb_height, ctb_count;
     int min_cb_width, min_cb_height;
@@ -229,5 +239,9 @@ int hevc_ps_read_pps(hevc_pps_t *out, const uint8_t *rbsp, size_t n);
 int hevc_ps_read_slice(hevc_slice_t *out, const uint8_t *rbsp, size_t n,
                         int nal_type, const hevc_sps_t *sps_store,
                         const hevc_pps_t *pps_store);
+
+/* Extracts VUI video_signal_type/colourimetry from an Annex-B HEVC SPS NAL unit.
+ * Returns 1 when video_signal_type_present_flag is set and parsed cleanly, 0 otherwise. */
+int hevc_parse_sps_video_signal(const uint8_t *data, size_t size, hevc_sps_t *sps);
 
 #endif /* BC250_HEVC_PS_H */

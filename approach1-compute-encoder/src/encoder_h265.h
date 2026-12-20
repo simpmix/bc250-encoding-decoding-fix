@@ -54,6 +54,8 @@ uint32_t hevc_encoder_get_max_frame_size(const hevc_encoder_t *encoder);
 int hevc_encoder_get_governor_tier(const hevc_encoder_t *encoder);
 void hevc_encoder_set_cbr_intent(hevc_encoder_t *encoder, bool cbr_intent);
 void hevc_encoder_set_icq_quality(hevc_encoder_t *encoder, int quality);
+void hevc_encoder_set_video_signal_from_sps(hevc_encoder_t *encoder,
+                                            const uint8_t *data, size_t size);
 
 /*
  * @input_memory: backing device memory of `input_surface`, needed for the

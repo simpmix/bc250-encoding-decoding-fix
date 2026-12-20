@@ -69,6 +69,7 @@
 #include "hevc_cabac.h"
 #include "hevc_intra.h"
 #include "hevc_inter.h"
+#include "hevc_ps.h"
 #include "dynamic_governor.h"
 #include "telemetry.h"
 #include <errno.h>
@@ -230,8 +231,19 @@ static size_t write_vps(uint8_t *buf, size_t buf_size, int bit_depth) {
     return off + bs_rbsp_to_ebsp(buf + off, buf_size - off, rbsp, bs_bytes_written(&bs));
 }
 
+typedef struct {
+    bool video_signal_type_present;
+    uint8_t video_format;
+    bool video_full_range;
+    bool colour_description_present;
+    uint8_t colour_primaries;
+    uint8_t transfer_characteristics;
+    uint8_t matrix_coeffs;
+} hevc_vui_signal_t;
+
 static size_t write_sps(uint8_t *buf, size_t buf_size, uint32_t coded_w, uint32_t coded_h,
-                         uint32_t real_w, uint32_t real_h, int level_idc, int bit_depth, int tu8) {
+                         uint32_t real_w, uint32_t real_h, int level_idc, int bit_depth,
+                         int tu8, const hevc_vui_signal_t *vui) {
     uint8_t rbsp[256];
     bitstream_t bs;
     bs_init(&bs, rbsp, sizeof(rbsp));
@@ -291,7 +303,29 @@ static size_t write_sps(uint8_t *buf, size_t buf_size, uint32_t coded_w, uint32_
     bs_write1(&bs, 0);   /* long_term_ref_pics_present_flag */
     bs_write1(&bs, 0);   /* sps_temporal_mvp_enable_flag */
     bs_write1(&bs, 0);   /* sps_strong_intra_smoothing_enable_flag */
-    bs_write1(&bs, 0);   /* vui_parameters_present_flag */
+    if (vui && vui->video_signal_type_present) {
+        bs_write1(&bs, 1); /* vui_parameters_present_flag */
+        bs_write1(&bs, 0); /* aspect_ratio_info_present_flag */
+        bs_write1(&bs, 0); /* overscan_info_present_flag */
+        bs_write1(&bs, 1); /* video_signal_type_present_flag */
+        bs_write_u(&bs, 3, vui->video_format & 0x07u);
+        bs_write1(&bs, vui->video_full_range ? 1 : 0);
+        bs_write1(&bs, vui->colour_description_present ? 1 : 0);
+        if (vui->colour_description_present) {
+            bs_write_u(&bs, 8, vui->colour_primaries);
+            bs_write_u(&bs, 8, vui->transfer_characteristics);
+            bs_write_u(&bs, 8, vui->matrix_coeffs);
+        }
+        bs_write1(&bs, 0); /* chroma_loc_info_present_flag */
+        bs_write1(&bs, 0); /* neutral_chroma_indication_flag */
+        bs_write1(&bs, 0); /* field_seq_flag */
+        bs_write1(&bs, 0); /* frame_field_info_present_flag */
+        bs_write1(&bs, 0); /* default_display_window_flag */
+        bs_write1(&bs, 0); /* vui_timing_info_present_flag */
+        bs_write1(&bs, 0); /* bitstream_restriction_flag */
+    } else {
+        bs_write1(&bs, 0); /* vui_parameters_present_flag */
+    }
     bs_write1(&bs, 0);   /* sps_extension_present_flag */
 
     bs_rbsp_trailing_bits(&bs);
@@ -505,6 +539,7 @@ struct hevc_encoder {
     size_t x265_cap;
     int icq_quality;
     bool intra_refresh;
+    hevc_vui_signal_t vui;
     bc250_latency_tracker_t telem_tracker;
     double telem_ema_ms;
 };
@@ -866,6 +901,28 @@ void hevc_encoder_set_icq_quality(hevc_encoder_t *encoder, int quality)
 {
     if (encoder) {
         encoder->icq_quality = (quality > 0 && quality <= 51) ? quality : 0;
+    }
+}
+
+void hevc_encoder_set_video_signal_from_sps(hevc_encoder_t *encoder,
+                                            const uint8_t *data, size_t size)
+{
+    if (!encoder || !data || size == 0) return;
+    hevc_sps_t parsed = {0};
+    if (!hevc_parse_sps_video_signal(data, size, &parsed)) return;
+
+    hevc_vui_signal_t next = {
+        .video_signal_type_present = true,
+        .video_format = parsed.video_format,
+        .video_full_range = parsed.video_full_range,
+        .colour_description_present = parsed.colour_description_present,
+        .colour_primaries = parsed.colour_primaries,
+        .transfer_characteristics = parsed.transfer_characteristics,
+        .matrix_coeffs = parsed.matrix_coeffs,
+    };
+    if (memcmp(&encoder->vui, &next, sizeof(next)) != 0) {
+        encoder->vui = next;
+        if (encoder->has_ref) encoder->force_idr = true;
     }
 }
 
@@ -1718,7 +1775,7 @@ static int encode_core(hevc_encoder_t *encoder, uint8_t *output_buf, size_t outp
                             encoder->coded_width, encoder->coded_height,
                             encoder->width, encoder->height,
                             hevc_pick_level_idc(encoder->coded_width, encoder->coded_height),
-                            encoder->bit_depth, encoder->tu8);
+                            encoder->bit_depth, encoder->tu8, &encoder->vui);
         total += write_pps(encoder->scratch_out + total, encoder->scratch_out_cap - total, encoder->qp,
                            encoder->wpp);
     }
@@ -1961,6 +2018,14 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
             .cbr_intent = encoder->cbr_intent,
             .live = is_live_caller(),
             .intra_refresh = encoder->intra_refresh,
+            .vui_present = encoder->vui.video_signal_type_present,
+            .vui_full_range = encoder->vui.video_full_range,
+            .color_primaries = encoder->vui.colour_description_present
+                ? encoder->vui.colour_primaries : 2,
+            .transfer_characteristics = encoder->vui.colour_description_present
+                ? encoder->vui.transfer_characteristics : 2,
+            .matrix_coefficients = encoder->vui.colour_description_present
+                ? encoder->vui.matrix_coeffs : 2,
         };
         int n = hevc_x265_encode(encoder->x265, &cfg,
                                  encoder->x265_y, (int)(encoder->width * bpp),
