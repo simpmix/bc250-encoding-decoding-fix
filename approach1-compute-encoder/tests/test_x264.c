@@ -95,6 +95,44 @@ int main(void)
     c = base; c.rc_mode = RC_VBR; c.crf = 23;
     run("ICQ as CRF", c, 8, -1);
 
+    /* Periodic intra-refresh: valid frames, no mid-stream full IDR spikes. */
+    c = base; c.rc_mode = RC_LOW_LATENCY; c.bitrate = 500000; c.live = true;
+    c.gop = 30; c.intra_refresh = true;
+    run("intra-refresh, live", c, 10, -1);
+
+    /* VUI colorimetry + full-range pass-through and reopen on metadata change. */
+    {
+        h264_x264_t *x = h264_x264_create();
+        assert(x);
+        c = base; c.rc_mode = RC_CBR; c.bitrate = 500000;
+        c.vui_present = true; c.vui_full_range = true;
+        c.color_primaries = 1; c.transfer_characteristics = 1; c.matrix_coefficients = 1;
+        fill(0);
+        int n0 = h264_x264_encode(x, &c, y_plane, W, uv_plane, W, false, 0, out, sizeof out);
+        assert(n0 > 0);
+        int t[64];
+        int k0 = nal_types(out, n0, t, 64);
+        assert(has(t, k0, 7) && has(t, k0, 8) && has(t, k0, 5));
+
+        /* Switching VUI range must trigger clean reopen with new SPS + IDR. */
+        c.vui_full_range = false;
+        fill(1);
+        int n1 = h264_x264_encode(x, &c, y_plane, W, uv_plane, W, false, 0, out, sizeof out);
+        assert(n1 > 0);
+        int k1 = nal_types(out, n1, t, 64);
+        assert(has(t, k1, 7) && has(t, k1, 5) && "VUI change reopens with IDR");
+        h264_x264_destroy(x);
+        printf("[test_x264] %-32s ok\n", "VUI colorimetry & reopen");
+    }
+
+    /* Invalid BC250_X264_CRF string must not collapse to CRF 0 (lossless). */
+    {
+        setenv("BC250_X264_CRF", "invalid", 1);
+        c = base; c.rc_mode = RC_VBR; c.crf = 28;
+        run("invalid CRF env ignored", c, 3, -1);
+        unsetenv("BC250_X264_CRF");
+    }
+
     /* A bitrate change reconfigures and carries on with P pictures; a size
      * change reopens, and the next picture is an IDR with new headers. */
     {

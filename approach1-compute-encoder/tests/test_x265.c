@@ -227,6 +227,78 @@ int main(void)
         printf("[test_x265] %-32s ok\n", "Preset selection logic");
     }
 
+    /* Bit-exact AVX2/SSE2 vs scalar chroma de-interleaving across tail widths */
+    {
+        const size_t widths[] = { 1, 3, 7, 8, 15, 16, 31, 32, 33, 65, 960 };
+        uint8_t src8[960 * 2], u8[960], v8[960];
+        uint16_t src10[960 * 2], u10[960], v10[960];
+        for (size_t i = 0; i < 960 * 2; i++) {
+            src8[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+            src10[i] = (uint16_t)(((i * 97u + 29u) & 0x3FFu) << 6);
+        }
+        for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+            size_t n = widths[wi];
+            memset(u8, 0xCC, sizeof(u8));
+            memset(v8, 0xDD, sizeof(v8));
+            hevc_x265_deinterleave_nv12_row(u8, v8, src8, n);
+            for (size_t c = 0; c < n; c++) {
+                assert(u8[c] == src8[c * 2]);
+                assert(v8[c] == src8[c * 2 + 1]);
+            }
+            memset(u10, 0xCC, sizeof(u10));
+            memset(v10, 0xDD, sizeof(v10));
+            hevc_x265_deinterleave_p010_row(u10, v10, src10, n);
+            for (size_t c = 0; c < n; c++) {
+                assert(u10[c] == (src10[c * 2] >> 6));
+                assert(v10[c] == (src10[c * 2 + 1] >> 6));
+            }
+        }
+        printf("[test_x265] %-32s ok\n", "AVX2/SSE2 chroma deinterleave");
+    }
+
+    /* Thread pool enforcement, ICQ/CRF, intra-refresh, and VUI colorimetry */
+    {
+        setenv("BC250_X265_THREADS", "2", 1);
+        hevc_x265_t *x = hevc_x265_create();
+        assert(x);
+        hevc_x265_config_t cfg = base;
+        cfg.rc_mode = RC_VBR;
+        cfg.crf = 24;
+        cfg.intra_refresh = true;
+        cfg.gop = 30;
+        cfg.vui_present = true;
+        cfg.vui_full_range = true;
+        cfg.color_primaries = 1;
+        cfg.transfer_characteristics = 1;
+        cfg.matrix_coefficients = 1;
+        fill_frame(0);
+        int n0 = hevc_x265_encode(x, &cfg, y_plane, W, uv_plane, W, true, 0, out, sizeof(out));
+        assert(n0 > 0);
+        assert(hevc_x265_get_threads(x) == 2);
+
+        /* VUI change reopens cleanly with fresh parameter sets */
+        cfg.vui_full_range = false;
+        fill_frame(1);
+        int n1 = hevc_x265_encode(x, &cfg, y_plane, W, uv_plane, W, false, 0, out, sizeof(out));
+        assert(n1 > 0);
+        int t[64];
+        int k = hevc_nal_types(out, n1, t, 64);
+        assert(has_nal(t, k, 32) && has_nal(t, k, 33) && has_nal(t, k, 34));
+        hevc_x265_destroy(x);
+        unsetenv("BC250_X265_THREADS");
+
+        /* Malformed thread override must keep default 4 instead of collapsing via atoi() */
+        setenv("BC250_X265_THREADS", "abc", 1);
+        x = hevc_x265_create();
+        assert(x);
+        cfg = base;
+        assert(hevc_x265_encode(x, &cfg, y_plane, W, uv_plane, W, true, cfg.qp, out, sizeof(out)) > 0);
+        assert(hevc_x265_get_threads(x) == 4);
+        hevc_x265_destroy(x);
+        unsetenv("BC250_X265_THREADS");
+        printf("[test_x265] %-32s ok\n", "Pools, ICQ, IR, VUI, env parse");
+    }
+
     printf("[test_x265] all tests passed!\n");
     return 0;
 }

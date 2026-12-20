@@ -539,6 +539,35 @@ int main(void)
     test_rate_control_jitter_and_burst();
     test_rate_control_motion_masking();
 
+    /* Hardening: strict env parsing + deadline_misses / peak_latency_ms / NaN guard */
+    {
+        setenv("BC250_FORCE_TIER", "invalid", 1);
+        setenv("BC250_GOVERNOR_DWELL_FRAMES", "bad", 1);
+        setenv("BC250_GOVERNOR_TIER1_MS", "nan", 1);
+        dynamic_governor_t gov;
+        dynamic_governor_init(&gov);
+        assert(gov.forced_tier == -1);
+        assert(gov.min_dwell_frames == 0);
+        assert(gov.tier1_overridden == false);
+        unsetenv("BC250_FORCE_TIER");
+        unsetenv("BC250_GOVERNOR_DWELL_FRAMES");
+        unsetenv("BC250_GOVERNOR_TIER1_MS");
+
+        dynamic_governor_set_deadline_ms(&gov, 16.0);
+        dynamic_governor_update(&gov, 20.5);
+        dynamic_governor_update(&gov, 5.0);
+        dynamic_governor_update(&gov, 0.0 / 0.0); /* NaN must not poison EMA or peak */
+        governor_stats_t st;
+        dynamic_governor_get_stats(&gov, &st);
+        assert(st.deadline_misses == 1);
+        assert(fabs(st.peak_latency_ms - 20.5) < 0.001);
+        assert(isfinite(st.ema_latency_ms));
+        dynamic_governor_reset(&gov);
+        dynamic_governor_get_stats(&gov, &st);
+        assert(st.deadline_misses == 0 && st.peak_latency_ms == 0.0);
+        printf("  ✓ Governor strict env parsing, NaN guard, and deadline metrics verified!\n");
+    }
+
     printf("\nALL DYNAMIC GOVERNOR TESTS PASSED!\n");
     return 0;
 }
