@@ -1491,6 +1491,7 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                                 }
 #endif
                                 target_bps = (uint32_t)(base_bps * pow(2.0, (25.0 - (double)q) / 6.0));
+                                hevc_encoder_set_icq_quality(c->hevc_enc, (int)q);
                             }
                         }
 
@@ -1508,6 +1509,8 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                                 h264_encoder_set_qp(c->h264_enc, rc->initial_qp);
                             }
                         } else if (c->hevc_enc) {
+                            if (rc->bits_per_second > 0)
+                                hevc_encoder_set_icq_quality(c->hevc_enc, 0);
                             if (target_bps > 0) {
                                 hevc_encoder_set_bitrate(c->hevc_enc, target_bps);
                                 bool cbr_intent = (rc->bits_per_second > 0) &&
@@ -1525,10 +1528,12 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                         uint32_t den = (fr->framerate >> 16) & 0xFFFF;
                         if (den == 0) den = 1;
                         if (num > 0) {
+                            uint32_t rounded_fps = (num + den / 2u) / den;
+                            if (rounded_fps == 0) rounded_fps = 1;
                             if (c->h264_enc) {
-                                h264_encoder_set_fps(c->h264_enc, num / den);
+                                h264_encoder_set_fps(c->h264_enc, rounded_fps);
                             } else if (c->hevc_enc) {
-                                hevc_encoder_set_fps(c->hevc_enc, num / den);
+                                hevc_encoder_set_fps(c->hevc_enc, rounded_fps);
                             }
                         }
                     } else if (misc->type == VAEncMiscParameterTypeQualityLevel && (c->h264_enc || c->hevc_enc)) {

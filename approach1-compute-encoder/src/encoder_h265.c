@@ -69,6 +69,7 @@
 #include "hevc_cabac.h"
 #include "hevc_intra.h"
 #include "hevc_inter.h"
+#include "dynamic_governor.h"
 #include "telemetry.h"
 #include <errno.h>
 #include <stdio.h>
@@ -502,6 +503,10 @@ struct hevc_encoder {
     uint8_t *x265_y;
     uint8_t *x265_uv;
     size_t x265_cap;
+    int icq_quality;
+    bool intra_refresh;
+    bc250_latency_tracker_t telem_tracker;
+    double telem_ema_ms;
 };
 
 static uint32_t round_up16(uint32_t v) { return (v + 15u) & ~15u; }
@@ -581,6 +586,12 @@ hevc_encoder_t *hevc_encoder_create_depth(bc250_gpu_context_t *gpu_ctx,
     }
     enc->pps_init_qp = enc->qp;
     enc->cbr_intent = false;
+    enc->icq_quality = 0;
+    {
+        const char *ir = getenv("BC250_X265_INTRA_REFRESH");
+        if (!ir || !*ir) ir = getenv("BC250_INTRA_REFRESH");
+        enc->intra_refresh = (ir && (strcmp(ir, "1") == 0 || strcmp(ir, "true") == 0));
+    }
     enc->qp_hint_applied = -1; /* no explicit QP hint applied yet - see hevc_encoder_set_qp() */
     enc->quality_level = 4;
     enc->max_frame_bits = 0;
@@ -848,6 +859,13 @@ void hevc_encoder_set_cbr_intent(hevc_encoder_t *encoder, bool cbr_intent)
 {
     if (encoder) {
         encoder->cbr_intent = cbr_intent;
+    }
+}
+
+void hevc_encoder_set_icq_quality(hevc_encoder_t *encoder, int quality)
+{
+    if (encoder) {
+        encoder->icq_quality = (quality > 0 && quality <= 51) ? quality : 0;
     }
 }
 
@@ -1849,6 +1867,12 @@ static int encode_core(hevc_encoder_t *encoder, uint8_t *output_buf, size_t outp
     telem.buffer_fullness = encoder->rc.buffer_fullness;
     telem.jitter_smoothing_active = (uint32_t)encoder->rc.jitter_smoothing_enabled;
     telem.total_frames = encoder->frame_count;
+    telem.width = encoder->width;
+    telem.height = encoder->height;
+    snprintf(telem.codec_name, sizeof(telem.codec_name), "%s", ten_bit ? "HEVC10" : "HEVC");
+    snprintf(telem.backend_name, sizeof(telem.backend_name), "hevc-cpu");
+    telem.last_encode_bytes = (uint32_t)(total <= UINT32_MAX ? total : UINT32_MAX);
+    telem.frame_deadline_ms = encoder->fps > 0 ? (1000.0 / (double)encoder->fps) : 16.666667;
     if (encoder->gpu) {
         telem.last_gpu_latency_ms = encoder->gpu->last_gpu_duration_ms;
         telem.is_async_compute = encoder->gpu->is_async_compute ? 1 : 0;
@@ -1902,6 +1926,11 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
     encoder->num_gpu_mvs = 0;
 
     if (encoder->x265 && gpu_ctx && input_surface.y_plane != VK_NULL_HANDLE) {
+        if ((input_surface.format == GPU_IMAGE_P010) != ten_bit) return -1;
+        if (fit_to_surface(encoder, input_surface.width, input_surface.height) != 0) return -1;
+        is_idr = (encoder->frame_count % encoder->gop_size == 0) || encoder->force_idr || !encoder->has_ref;
+
+        const uint64_t enc_t0_ns = bc250_monotonic_ns();
         size_t bpp = ten_bit ? 2 : 1;
         size_t need = (size_t)encoder->width * encoder->height * bpp;
         if (need > encoder->x265_cap) {
@@ -1926,11 +1955,12 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
             .rc_mode = encoder->rc.mode,
             .bitrate = encoder->bitrate,
             .qp = encoder->qp,
-            .crf = (encoder->rc.mode == RC_CQP) ? encoder->qp : 0,
+            .crf = encoder->icq_quality,
             .quality_level = encoder->quality_level,
             .ten_bit = ten_bit,
             .cbr_intent = encoder->cbr_intent,
-            .live = is_live_caller()
+            .live = is_live_caller(),
+            .intra_refresh = encoder->intra_refresh,
         };
         int n = hevc_x265_encode(encoder->x265, &cfg,
                                  encoder->x265_y, (int)(encoder->width * bpp),
@@ -1941,6 +1971,42 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
             encoder->frame_count++;
             encoder->force_idr = false;
             encoder->has_ref = true;
+            const uint64_t enc_t1_ns = bc250_monotonic_ns();
+            double wall_ms = (enc_t0_ns > 0 && enc_t1_ns >= enc_t0_ns)
+                           ? (double)(enc_t1_ns - enc_t0_ns) / 1e6 : 0.0;
+            encoder->telem_ema_ms = (encoder->telem_ema_ms <= 0.0)
+                                  ? wall_ms : (0.75 * encoder->telem_ema_ms + 0.25 * wall_ms);
+            bc250_latency_tracker_record(&encoder->telem_tracker, wall_ms, (size_t)n, enc_t1_ns);
+            double p95_ms = 0.0, p99_ms = 0.0, max_ms = 0.0, meas_fps = 0.0;
+            uint32_t meas_bps = 0;
+            bc250_latency_tracker_snapshot(&encoder->telem_tracker, &p95_ms, &p99_ms, &max_ms, &meas_fps, &meas_bps);
+
+            bc250_telemetry_data_t telem = {0};
+            telem.last_cpu_latency_ms = wall_ms;
+            telem.total_frame_latency_ms = wall_ms;
+            telem.ema_gpu_latency_ms = encoder->telem_ema_ms;
+            telem.frame_deadline_ms = encoder->fps > 0 ? (1000.0 / (double)encoder->fps) : 16.666667;
+            telem.current_tier = (uint32_t)GOV_TIER_2_CPU_OFFLOAD;
+            snprintf(telem.tier_name, sizeof(telem.tier_name), "x265 CPU");
+            telem.total_frames = encoder->frame_count;
+            telem.offload_frames = encoder->frame_count;
+            telem.target_fps = (double)encoder->fps;
+            telem.measured_fps = meas_fps > 0.0 ? meas_fps : (double)encoder->fps;
+            telem.target_bitrate = encoder->bitrate;
+            telem.current_qp = (uint32_t)(encoder->icq_quality > 0 ? encoder->icq_quality : encoder->qp);
+            telem.buffer_fullness = encoder->rc.buffer_fullness;
+            telem.jitter_smoothing_active = (uint32_t)encoder->rc.jitter_smoothing_enabled;
+            telem.width = encoder->width;
+            telem.height = encoder->height;
+            snprintf(telem.codec_name, sizeof(telem.codec_name), "%s", ten_bit ? "HEVC10" : "HEVC");
+            snprintf(telem.backend_name, sizeof(telem.backend_name), "x265");
+            telem.measured_bitrate_bps = meas_bps;
+            telem.last_encode_bytes = (uint32_t)n;
+            telem.p95_latency_ms = p95_ms;
+            telem.p99_latency_ms = p99_ms;
+            telem.max_latency_ms = max_ms;
+            telem.intra_refresh_active = encoder->intra_refresh ? 1u : 0u;
+            bc250_telemetry_update(&telem);
             return n;
         }
         return -1;

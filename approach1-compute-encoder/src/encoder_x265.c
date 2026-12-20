@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,46 @@ static void unpack_p010_row_sse2(uint16_t *dst, const uint16_t *src, size_t n) {
     }
     for (; c < n; c++) {
         dst[c] = src[c] >> 6;
+    }
+}
+
+__attribute__((target("avx2"), unused))
+static void deinterleave_p010_row_avx2(uint16_t *dst_u, uint16_t *dst_v, const uint16_t *src_uv, size_t n) {
+    size_t c = 0;
+    const __m256i mask = _mm256_set1_epi32(0x0000FFFF);
+    for (; c + 16 <= n; c += 16) {
+        __m256i v0 = _mm256_srli_epi16(_mm256_loadu_si256((const __m256i *)(src_uv + 2 * c)), 6);
+        __m256i v1 = _mm256_srli_epi16(_mm256_loadu_si256((const __m256i *)(src_uv + 2 * c + 16)), 6);
+        __m256i u16 = _mm256_packs_epi32(_mm256_and_si256(v0, mask), _mm256_and_si256(v1, mask));
+        __m256i v16 = _mm256_packs_epi32(_mm256_srli_epi32(v0, 16), _mm256_srli_epi32(v1, 16));
+        u16 = _mm256_permute4x64_epi64(u16, 0xD8);
+        v16 = _mm256_permute4x64_epi64(v16, 0xD8);
+        _mm256_storeu_si256((__m256i *)(dst_u + c), u16);
+        _mm256_storeu_si256((__m256i *)(dst_v + c), v16);
+    }
+    for (; c < n; c++) {
+        dst_u[c] = src_uv[c * 2] >> 6;
+        dst_v[c] = src_uv[c * 2 + 1] >> 6;
+    }
+}
+
+__attribute__((target("avx2"), unused))
+static void deinterleave_nv12_row_avx2(uint8_t *dst_u, uint8_t *dst_v, const uint8_t *src_uv, size_t n) {
+    size_t c = 0;
+    const __m256i mask = _mm256_set1_epi16(0x00FF);
+    for (; c + 32 <= n; c += 32) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src_uv + 2 * c));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src_uv + 2 * c + 32));
+        __m256i u8 = _mm256_packus_epi16(_mm256_and_si256(v0, mask), _mm256_and_si256(v1, mask));
+        __m256i v8 = _mm256_packus_epi16(_mm256_srli_epi16(v0, 8), _mm256_srli_epi16(v1, 8));
+        u8 = _mm256_permute4x64_epi64(u8, 0xD8);
+        v8 = _mm256_permute4x64_epi64(v8, 0xD8);
+        _mm256_storeu_si256((__m256i *)(dst_u + c), u8);
+        _mm256_storeu_si256((__m256i *)(dst_v + c), v8);
+    }
+    for (; c < n; c++) {
+        dst_u[c] = src_uv[c * 2];
+        dst_v[c] = src_uv[c * 2 + 1];
     }
 }
 
@@ -106,6 +147,44 @@ static void deinterleave_nv12_row_sse2(uint8_t *dst_u, uint8_t *dst_v, const uin
     }
 }
 #endif
+
+void hevc_x265_deinterleave_nv12_row(uint8_t *dst_u, uint8_t *dst_v,
+                                     const uint8_t *src_uv, size_t count) {
+    if (!dst_u || !dst_v || !src_uv || count == 0) return;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    if (__builtin_cpu_supports("avx2")) {
+        deinterleave_nv12_row_avx2(dst_u, dst_v, src_uv, count);
+        return;
+    }
+    if (__builtin_cpu_supports("sse2")) {
+        deinterleave_nv12_row_sse2(dst_u, dst_v, src_uv, count);
+        return;
+    }
+#endif
+    for (size_t c = 0; c < count; c++) {
+        dst_u[c] = src_uv[c * 2];
+        dst_v[c] = src_uv[c * 2 + 1];
+    }
+}
+
+void hevc_x265_deinterleave_p010_row(uint16_t *dst_u, uint16_t *dst_v,
+                                     const uint16_t *src_uv, size_t count) {
+    if (!dst_u || !dst_v || !src_uv || count == 0) return;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    if (__builtin_cpu_supports("avx2")) {
+        deinterleave_p010_row_avx2(dst_u, dst_v, src_uv, count);
+        return;
+    }
+    if (__builtin_cpu_supports("sse2")) {
+        deinterleave_p010_row_sse2(dst_u, dst_v, src_uv, count);
+        return;
+    }
+#endif
+    for (size_t c = 0; c < count; c++) {
+        dst_u[c] = src_uv[c * 2] >> 6;
+        dst_v[c] = src_uv[c * 2 + 1] >> 6;
+    }
+}
 
 #if defined(__linux__)
 extern char *program_invocation_short_name;
@@ -196,6 +275,32 @@ const char *hevc_x265_preset_for(const hevc_x265_config_t *cfg)
 #include <dlfcn.h>
 #include <pthread.h>
 #include <x265.h>
+
+static bool x265_parse_env_long(const char *name, long min_val, long max_val, long *out)
+{
+    const char *env = getenv(name);
+    if (!env || !*env) return false;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || v < min_val || v > max_val)
+        return false;
+    *out = v;
+    return true;
+}
+
+static bool x265_parse_env_float(const char *name, float min_val, float max_val, float *out)
+{
+    const char *env = getenv(name);
+    if (!env || !*env) return false;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(env, &end);
+    if (errno != 0 || end == env || *end != '\0' || !isfinite(v) || v < (double)min_val || v > (double)max_val)
+        return false;
+    *out = (float)v;
+    return true;
+}
 
 static bool is_steam_caller(void)
 {
@@ -391,6 +496,7 @@ struct hevc_x265 {
     hevc_x265_config_t applied;
     const char *preset;
     int threads;
+    char pools_buf[16];
     int64_t pts;
     uint8_t *i420_y;
     size_t i420_y_cap;
@@ -457,28 +563,27 @@ static int get_cmdline_threads(void)
 
 static int threads_for(const hevc_x265_config_t *cfg)
 {
-    const char *env = getenv("BC250_X265_THREADS");
-    if (!env || !*env) env = getenv("BC250_HEVC_THREADS");
-    if (!env || !*env) env = getenv("BC250_THREADS");
-    if (env && *env) {
-        int t = atoi(env);
-        if (t >= 0 && t <= 64) return t;
-    }
-    const char *env_max = getenv("BC250_MAX_CPU_THREADS");
-    if (env_max && *env_max) {
-        int t = atoi(env_max);
-        if (t >= 0 && t <= 64) return t;
-    }
+    long t = 0;
+    if (x265_parse_env_long("BC250_X265_THREADS", 0, 64, &t)) return (int)t;
+    if (x265_parse_env_long("BC250_HEVC_THREADS", 0, 64, &t)) return (int)t;
+    if (x265_parse_env_long("BC250_THREADS", 0, 64, &t)) return (int)t;
+    if (x265_parse_env_long("BC250_MAX_CPU_THREADS", 0, 64, &t)) return (int)t;
     int cmd_t = get_cmdline_threads();
     if (cmd_t > 0 && cmd_t <= 64) return cmd_t;
     (void)cfg;
     return 4;
 }
 
+int hevc_x265_get_threads(const hevc_x265_t *x)
+{
+    return x ? x->threads : 0;
+}
+
 static void set_rate(x265_param *p, const hevc_x265_config_t *cfg)
 {
     p->rc.vbvMaxBitrate = 0;
     p->rc.vbvBufferSize = 0;
+    p->rc.bStrictCbr = 0;
     p->bEmitHRDSEI = 0;
 
     if (cfg->rc_mode == RC_CQP) {
@@ -489,11 +594,7 @@ static void set_rate(x265_param *p, const hevc_x265_config_t *cfg)
     if (cfg->crf > 0) {
         p->rc.rateControlMode = X265_RC_CRF;
         float crf_val = (float)(cfg->crf > 51 ? 51 : cfg->crf);
-        const char *env_crf = getenv("BC250_X265_CRF");
-        if (env_crf && *env_crf) {
-            float env_val = (float)atof(env_crf);
-            if (env_val >= 0.0f && env_val <= 51.0f) crf_val = env_val;
-        }
+        x265_parse_env_float("BC250_X265_CRF", 0.0f, 51.0f, &crf_val);
         p->rc.rfConstant = (double)crf_val;
         return;
     }
@@ -502,10 +603,18 @@ static void set_rate(x265_param *p, const hevc_x265_config_t *cfg)
     p->rc.bitrate = cfg->bitrate ? (int)(cfg->bitrate / 1000) : 5000;
     if (cfg->rc_mode == RC_LOW_LATENCY) {
         p->rc.vbvMaxBitrate = p->rc.bitrate;
-        p->rc.vbvBufferSize = p->rc.bitrate / (cfg->fps ? (int)cfg->fps : 30);
+        int fps = cfg->fps ? (int)cfg->fps : 30;
+        p->rc.vbvBufferSize = p->rc.bitrate / fps > 0 ? p->rc.bitrate / fps : 1;
+    } else if (cfg->rc_mode == RC_CBR) {
+        p->rc.vbvMaxBitrate = p->rc.bitrate;
+        p->rc.vbvBufferSize = p->rc.bitrate;
     } else {
         p->rc.vbvMaxBitrate = p->rc.bitrate * 3 / 2;
         p->rc.vbvBufferSize = p->rc.bitrate;
+    }
+    if (cfg->cbr_intent && cfg->rc_mode != RC_VBR) {
+        p->rc.bStrictCbr = 1;
+        p->bEmitHRDSEI = 1;
     }
 }
 
@@ -577,17 +686,34 @@ static int open_encoder(hevc_x265_t *x, const hevc_x265_config_t *cfg)
     x->param.keyframeMax = cfg->gop ? (int)cfg->gop : (int)x->param.fpsNum;
     x->param.bRepeatHeaders = 1;
     x->param.bAnnexB = 1;
+    if (x->threads > 0) {
+        snprintf(x->pools_buf, sizeof(x->pools_buf), "%d", x->threads);
+        x->param.pools = x->pools_buf;
+    }
 
     if (cfg->live) {
         x->param.bframes = 0;
         x->param.bEnableWavefront = is_steam_caller() ? 0 : 1;
     } else {
         x->param.bEnableWavefront = 1;
-        const char *env_b = getenv("BC250_BFRAMES");
-        if (env_b && *env_b) {
-            x->param.bframes = atoi(env_b);
+        long bf = 0;
+        if (x265_parse_env_long("BC250_BFRAMES", 0, 16, &bf)) {
+            x->param.bframes = (int)bf;
         } else {
             x->param.bframes = 0; /* Zero-latency single-frame contract for VA-API */
+        }
+    }
+    x->param.bIntraRefresh = (cfg->intra_refresh && x->param.bframes == 0) ? 1 : 0;
+
+    if (cfg->vui_present) {
+        x->param.vui.bEnableVideoSignalTypePresentFlag = 1;
+        x->param.vui.videoFormat = 5; /* unspecified */
+        x->param.vui.bEnableVideoFullRangeFlag = cfg->vui_full_range ? 1 : 0;
+        if (cfg->color_primaries || cfg->transfer_characteristics || cfg->matrix_coefficients) {
+            x->param.vui.bEnableColorDescriptionPresentFlag = 1;
+            x->param.vui.colorPrimaries = cfg->color_primaries ? cfg->color_primaries : 2;
+            x->param.vui.transferCharacteristics = cfg->transfer_characteristics ? cfg->transfer_characteristics : 2;
+            x->param.vui.matrixCoeffs = cfg->matrix_coefficients ? cfg->matrix_coefficients : 2;
         }
     }
 
@@ -622,7 +748,16 @@ hevc_x265_t *hevc_x265_create(void)
 static bool same_structure(const hevc_x265_config_t *a, const hevc_x265_config_t *b)
 {
     return a->width == b->width && a->height == b->height && a->fps == b->fps
-        && a->ten_bit == b->ten_bit && a->live == b->live && a->rc_mode == b->rc_mode;
+        && a->gop == b->gop && a->quality_level == b->quality_level
+        && a->ten_bit == b->ten_bit && a->live == b->live
+        && a->intra_refresh == b->intra_refresh
+        && a->vui_present == b->vui_present
+        && a->vui_full_range == b->vui_full_range
+        && a->color_primaries == b->color_primaries
+        && a->transfer_characteristics == b->transfer_characteristics
+        && a->matrix_coefficients == b->matrix_coefficients
+        && (a->rc_mode == RC_CQP) == (b->rc_mode == RC_CQP)
+        && (a->crf > 0) == (b->crf > 0);
 }
 
 static bool same_rate(const hevc_x265_config_t *a, const hevc_x265_config_t *b)
@@ -678,43 +813,19 @@ int hevc_x265_encode(hevc_x265_t *x, const hevc_x265_config_t *cfg,
         x->i420_cap = plane_sz;
     }
 
-    int has_sse2_chroma = 0;
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    has_sse2_chroma = __builtin_cpu_supports("sse2");
-#endif
     if (!cfg->ten_bit) {
-        /* De-interleave NV12 to I420 */
         for (size_t r = 0; r < plane_h; r++) {
             const uint8_t *src_uv_row = uv + r * (size_t)uv_stride;
             uint8_t *dst_u_row = x->i420_u + r * plane_w;
             uint8_t *dst_v_row = x->i420_v + r * plane_w;
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-            if (has_sse2_chroma) {
-                deinterleave_nv12_row_sse2(dst_u_row, dst_v_row, src_uv_row, plane_w);
-                continue;
-            }
-#endif
-            for (size_t c = 0; c < plane_w; c++) {
-                dst_u_row[c] = src_uv_row[c * 2];
-                dst_v_row[c] = src_uv_row[c * 2 + 1];
-            }
+            hevc_x265_deinterleave_nv12_row(dst_u_row, dst_v_row, src_uv_row, plane_w);
         }
     } else {
-        /* De-interleave P010 (16-bit MSB-aligned) to 10-bit I420 (LSB-aligned) */
         for (size_t r = 0; r < plane_h; r++) {
             const uint16_t *src_uv_row = (const uint16_t *)(uv + r * (size_t)uv_stride);
             uint16_t *dst_u_row = (uint16_t *)(x->i420_u + r * plane_w * 2);
             uint16_t *dst_v_row = (uint16_t *)(x->i420_v + r * plane_w * 2);
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-            if (has_sse2_chroma) {
-                deinterleave_p010_row_sse2(dst_u_row, dst_v_row, src_uv_row, plane_w);
-                continue;
-            }
-#endif
-            for (size_t c = 0; c < plane_w; c++) {
-                dst_u_row[c] = src_uv_row[c * 2] >> 6;
-                dst_v_row[c] = src_uv_row[c * 2 + 1] >> 6;
-            }
+            hevc_x265_deinterleave_p010_row(dst_u_row, dst_v_row, src_uv_row, plane_w);
         }
     }
 
@@ -819,5 +930,6 @@ int hevc_x265_encode(hevc_x265_t *x, const hevc_x265_config_t *cfg,
 }
 void hevc_x265_destroy(hevc_x265_t *x) { (void)x; }
 bool hevc_x265_supports_10bit(void) { return false; }
+int hevc_x265_get_threads(const hevc_x265_t *x) { (void)x; return 0; }
 
 #endif /* BC250_HAVE_X265 */
