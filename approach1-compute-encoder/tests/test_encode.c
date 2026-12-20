@@ -420,6 +420,70 @@ static void test_slice_boundary_intra_sanitization(void) {
     printf("[test_encode] Slice boundary intra mode sanitization passed.\n");
 }
 
+static size_t find_idr_slice_len(const uint8_t *buf, size_t len) {
+    for (size_t p = 0; p + 4 < len; p++) {
+        if (buf[p] == 0x00 && buf[p + 1] == 0x00 &&
+            buf[p + 2] == 0x00 && buf[p + 3] == 0x01 &&
+            (buf[p + 4] & 0x1F) == 5) {
+            size_t end = len;
+            for (size_t q = p + 5; q + 3 < len; q++) {
+                if (buf[q] == 0x00 && buf[q + 1] == 0x00 &&
+                    buf[q + 2] == 0x00 && buf[q + 3] == 0x01) {
+                    end = q;
+                    break;
+                }
+            }
+            return end - (p + 5);
+        }
+    }
+    return 0;
+}
+
+/*
+ * Regression: h264_encoder_encode_raw() previously emitted I_16x16 headers
+ * without the mandatory Intra16x16DCLevel CAVLC block (ITU-T H.264 7.3.5.3),
+ * causing FFmpeg to report "error while decoding MB 1 0". Each flat DC MB
+ * must encode ue(3)=00100 + ue(0)=1 + se(0)=1 + coeff_token(nC=0,0)=1 (8 bits),
+ * so 32 extra macroblocks must grow the IDR slice payload by exactly 32 bytes
+ * (not 28 bytes).
+ */
+static void test_raw_idr_intra16_dc_block(void) {
+    printf("[test_encode] Regression: raw IDR Intra16x16DCLevel block presence...\n");
+    const char *orig_fm = getenv("BC250_FAST_MODE");
+    char saved_fm[32] = {0};
+    if (orig_fm) strncpy(saved_fm, orig_fm, sizeof(saved_fm) - 1);
+    test_setenv("BC250_FAST_MODE", NULL);
+
+    uint8_t y[128 * 128];
+    uint8_t uv[128 * 64];
+    uint8_t out64[65536];
+    uint8_t out128[65536];
+    memset(y, 128, sizeof(y));
+    memset(uv, 128, sizeof(uv));
+
+    h264_encoder_t *e64 = h264_encoder_create(NULL, 64, 128, 30, 1000000, PROFILE_BASELINE);
+    h264_encoder_t *e128 = h264_encoder_create(NULL, 128, 128, 30, 1000000, PROFILE_BASELINE);
+    assert(e64 && e128);
+    h264_encoder_set_rc_mode(e64, RC_CQP);
+    h264_encoder_set_rc_mode(e128, RC_CQP);
+    h264_encoder_set_qp(e64, 26);
+    h264_encoder_set_qp(e128, 26);
+
+    int w64 = h264_encoder_encode_raw(e64, y, 64, uv, 64, out64, sizeof(out64));
+    int w128 = h264_encoder_encode_raw(e128, y, 128, uv, 128, out128, sizeof(out128));
+    assert(w64 > 0 && w128 > 0);
+
+    size_t s64 = find_idr_slice_len(out64, (size_t)w64);
+    size_t s128 = find_idr_slice_len(out128, (size_t)w128);
+    assert(s64 > 0 && s128 > s64);
+    assert(s128 - s64 == 32);
+
+    h264_encoder_destroy(e64);
+    h264_encoder_destroy(e128);
+    if (orig_fm) test_setenv("BC250_FAST_MODE", saved_fm);
+    printf("[test_encode] Raw IDR Intra16x16DCLevel block verified (+32 bytes for 32 flat MBs).\n");
+}
+
 int main(void) {
     /* Isolate test execution from host environment variables */
     const char *orig_slices = getenv("BC250_SLICES_PER_FRAME");
@@ -437,6 +501,7 @@ int main(void) {
     test_rate_control_low_latency_and_jitter();
     test_multislice_parallel_encoding();
     test_slice_boundary_intra_sanitization();
+    test_raw_idr_intra16_dc_block();
 
     printf("[test_encode] Starting H.264 end-to-end bitstream encoding test...\n");
 

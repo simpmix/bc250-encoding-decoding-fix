@@ -4095,6 +4095,11 @@ int h264_encoder_encode_raw(h264_encoder_t *encoder,
                 bool top_avail  = (mby > 0 && (mb - encoder->width_in_mbs) >= start_mb);
                 mode = h264_sanitize_i16_mode(mode, top_avail, left_avail);
                 cavlc_write_mb_i16x16_header(&bs, mode, H264_CHROMA_DC, 0, 0, 0);
+                /* Per ITU-T H.264 7.3.5.3, an Intra_16x16 MB always codes its
+                 * Intra16x16DCLevel block even when cbp_luma/cbp_chroma are 0.
+                 * All neighbors carry zero nonzero counts here, so nC == 0. */
+                static const int16_t zero16[16] = {0};
+                cavlc_write_4x4_block(&bs, zero16, 0);
             }
         } else {
             uint32_t current_skip_run = 0;
