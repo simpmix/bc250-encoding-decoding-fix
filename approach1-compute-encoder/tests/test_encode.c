@@ -123,6 +123,15 @@ static void test_rate_control_cqp_and_vbr(void) {
     rc_update_stats(&rc_cbr, 100000);
     assert(rc_cbr.buffer_fullness == initial_fullness);
 
+    test_setenv("BC250_QP_MIN", "abc");
+    rate_control_t rc_bad_min = {0};
+    rc_init(&rc_bad_min, RC_CBR, 5000000, 60.0, 1920, 1080);
+    assert(rc_bad_min.qp_min == 12);
+    test_setenv("BC250_QP_MIN", "18");
+    rc_init(&rc_bad_min, RC_CBR, 5000000, 60.0, 1920, 1080);
+    assert(rc_bad_min.qp_min == 18);
+    test_setenv("BC250_QP_MIN", NULL);
+
     /* Test h264_encoder_set_rc_mode and h264_encoder_set_qp */
     h264_encoder_t *enc = h264_encoder_create(NULL, 1920, 1080, 60, 5000000, PROFILE_BASELINE);
     assert(enc != NULL);

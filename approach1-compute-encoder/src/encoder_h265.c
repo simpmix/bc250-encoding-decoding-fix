@@ -64,6 +64,7 @@
  */
 
 #include "encoder_h265.h"
+#include "bc250_env.h"
 #include "encoder_x265.h"
 #include "bitstream.h"
 #include "hevc_cabac.h"
@@ -575,9 +576,10 @@ hevc_encoder_t *hevc_encoder_create_depth(bc250_gpu_context_t *gpu_ctx,
     bool qp_pinned = false;
     {
         const char *qp_env = getenv("BC250_HEVC_QP");
-        if (qp_env) {
-            int q = atoi(qp_env);
-            if (q >= 1 && q <= 51) { enc->qp = q; qp_pinned = true; }
+        long q = 0;
+        if (qp_env && bc250_parse_strict_long(qp_env, 1, 51, &q)) {
+            enc->qp = (int)q;
+            qp_pinned = true;
         }
     }
     enc->pps_init_qp = enc->qp;
@@ -631,14 +633,7 @@ hevc_encoder_t *hevc_encoder_create_depth(bc250_gpu_context_t *gpu_ctx,
     enc->quality_level = 4;
     enc->max_frame_bits = 0;
 
-    enc->gop_size = enc->fps;
-    {
-        const char *gop_env = getenv("BC250_HEVC_GOP");
-        if (gop_env) {
-            int g = atoi(gop_env);
-            if (g >= 1) enc->gop_size = (uint32_t)g;
-        }
-    }
+    enc->gop_size = (uint32_t)bc250_env_long("BC250_HEVC_GOP", 1, INT_MAX, (long)enc->fps);
     enc->poc = 0;
     enc->force_idr = false;
     enc->has_ref = false;
@@ -820,12 +815,9 @@ hevc_encoder_t *hevc_encoder_create_depth(bc250_gpu_context_t *gpu_ctx,
     enc->num_slices = enc->wpp ? 1 : 4;
     if (enc->num_slices > (int)enc->height_ctu) enc->num_slices = (int)enc->height_ctu;
     {
-        const char *s = getenv("BC250_HEVC_SLICES");
-        if (s) {
-            int n = atoi(s);
-            if (n >= 1 && n <= HEVC_MAX_SLICES) enc->num_slices = n;
-            if (enc->num_slices > (int)enc->height_ctu) enc->num_slices = (int)enc->height_ctu;
-        }
+        long n = bc250_env_long("BC250_HEVC_SLICES", 1, HEVC_MAX_SLICES, (long)enc->num_slices);
+        enc->num_slices = (int)n;
+        if (enc->num_slices > (int)enc->height_ctu) enc->num_slices = (int)enc->height_ctu;
     }
     {
         size_t per = luma_size / (size_t)enc->num_slices + 262144;

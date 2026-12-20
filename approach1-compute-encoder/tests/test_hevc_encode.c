@@ -678,6 +678,20 @@ static void test_hevc_vui_roundtrip(void)
     assert(parsed.colour_primaries == 9 && parsed.transfer_characteristics == 16 && parsed.matrix_coeffs == 9);
     hevc_encoder_destroy(enc10);
 
+    /* Invalid HEVC env vars must be ignored rather than pinning QP or corrupting GOP */
+    set_env_var("BC250_HEVC_QP", "abc");
+    set_env_var("BC250_HEVC_GOP", "abc");
+    set_env_var("BC250_HEVC_SLICES", "999");
+    hevc_encoder_t *enc_bad = hevc_encoder_create_depth(NULL, w, h, 30, 1000000, 8);
+    assert(enc_bad != NULL);
+    assert(hevc_encoder_get_rc_mode(enc_bad) == RC_LOW_LATENCY);
+    assert(hevc_encoder_get_qp(enc_bad) == 27);
+    assert(hevc_encoder_get_gop_size(enc_bad) == 30);
+    hevc_encoder_destroy(enc_bad);
+    unset_env_var("BC250_HEVC_QP");
+    unset_env_var("BC250_HEVC_GOP");
+    unset_env_var("BC250_HEVC_SLICES");
+
     printf("[test_hevc_encode] HEVC VUI / HDR10 colourimetry round-trip OK.\n");
 }
 

@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include "gpu_compute.h"
 #include "worker_pool.h"
+#include "bc250_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3069,9 +3070,11 @@ static bool is_live_caller(void)
 static uint64_t get_fence_timeout_ns(void) {
     const char *env_timeout = getenv("BC250_GPU_TIMEOUT_MS");
     if (env_timeout && *env_timeout) {
-        int ms = atoi(env_timeout);
-        if (ms > 0) return (uint64_t)ms * 1000000ULL;
-        if (ms == 0) return UINT64_MAX;
+        long ms = 0;
+        if (bc250_parse_strict_long(env_timeout, 0, INT_MAX, &ms)) {
+            if (ms > 0) return (uint64_t)ms * 1000000ULL;
+            return UINT64_MAX;
+        }
     }
     if (is_live_caller()) {
         /* Live streaming deadline protection - 50 ms, not one 60 fps frame

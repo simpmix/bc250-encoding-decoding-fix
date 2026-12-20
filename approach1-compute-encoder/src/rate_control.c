@@ -6,6 +6,7 @@
  * rate_control.c - Proportional-Integral CBR/VBR/Low-Latency rate controller
  */
 #include "rate_control.h"
+#include "bc250_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -50,12 +51,7 @@ extern char *program_invocation_short_name;
 #define RC_QP_PER_DOUBLING 6.0        /* QP cost of one bitrate doubling */
 
 static int get_configured_qp_min(void) {
-    const char *env_qp_min = getenv("BC250_QP_MIN");
-    if (env_qp_min && *env_qp_min) {
-        int q = atoi(env_qp_min);
-        if (q >= 1 && q <= 51) return q;
-    }
-    return 12;
+    return (int)bc250_env_long("BC250_QP_MIN", 1, 51, 12);
 }
 
 static int rc_estimate_base_qp(uint32_t bitrate, double fps, uint32_t width, uint32_t height, int qp_bias) {

@@ -6,6 +6,7 @@
  */
 #include "encoder_x265.h"
 #include "rate_control.h"
+#include "bc250_env.h"
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -509,62 +510,6 @@ struct hevc_x265 {
     size_t i420_cap;
 };
 
-static int get_cmdline_threads(void)
-{
-#if defined(__linux__)
-    static int cached_threads = -1;
-    if (cached_threads != -1) return cached_threads;
-
-    FILE *f = fopen("/proc/self/cmdline", "rb");
-    if (!f) {
-        cached_threads = 0;
-        return 0;
-    }
-
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    if (n == 0) {
-        cached_threads = 0;
-        return 0;
-    }
-    buf[n] = '\0';
-
-    size_t pos = 0;
-    while (pos < n) {
-        const char *arg = buf + pos;
-        size_t len = strlen(arg);
-
-        if ((strcmp(arg, "-threads") == 0 || strcmp(arg, "--threads") == 0 ||
-             strcmp(arg, "-slices") == 0 || strcmp(arg, "--slices") == 0) && (pos + len + 1 < n)) {
-            const char *val = buf + pos + len + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 64) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        } else if (strncmp(arg, "-threads=", 9) == 0 || strncmp(arg, "--threads=", 10) == 0) {
-            const char *val = strchr(arg, '=') + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 64) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        } else if (strncmp(arg, "-slices=", 8) == 0 || strncmp(arg, "--slices=", 9) == 0) {
-            const char *val = strchr(arg, '=') + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 64) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        }
-        pos += len + 1;
-    }
-    cached_threads = 0;
-#endif
-    return 0;
-}
-
 static int threads_for(const hevc_x265_config_t *cfg)
 {
     long t = 0;
@@ -572,7 +517,7 @@ static int threads_for(const hevc_x265_config_t *cfg)
     if (x265_parse_env_long("BC250_HEVC_THREADS", 0, 64, &t)) return (int)t;
     if (x265_parse_env_long("BC250_THREADS", 0, 64, &t)) return (int)t;
     if (x265_parse_env_long("BC250_MAX_CPU_THREADS", 0, 64, &t)) return (int)t;
-    int cmd_t = get_cmdline_threads();
+    int cmd_t = bc250_cmdline_threads(64);
     if (cmd_t > 0 && cmd_t <= 64) return cmd_t;
     (void)cfg;
     return 4;

@@ -20,6 +20,7 @@
  * the header wins.
  */
 #include "va_backend.h"
+#include "bc250_env.h"
 #include "decoder_h265.h"
 #include "bitreader.h"
 #include "hevc_dec_tables.h"   /* the diagonal scans, for the matrices */
@@ -842,7 +843,9 @@ static struct bc250_hevc_async *async_start(bc250_driver_data *data,
      * after vaEndPicture has returned. */
     int want = HEVC_DECODER_FRAMES;
     const char *s = getenv("BC250_HEVC_FRAMES");
-    if (s && atoi(s) >= 1 && atoi(s) < want) want = atoi(s);
+    long parsed_frames = 0;
+    if (s && bc250_parse_strict_long(s, 1, want - 1, &parsed_frames))
+        want = (int)parsed_frames;
     for (int k = 0; k < want; k++) {
         struct decode_worker *w = &a->w[a->n_workers];
         w->a = a;

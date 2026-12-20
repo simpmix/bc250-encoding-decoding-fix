@@ -21,6 +21,7 @@ extern char *program_invocation_short_name;
 #endif
 
 #include "cpu_simd_me.h"
+#include "bc250_env.h"
 
 #if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -238,82 +239,11 @@ static inline hpel_sad_16x16_fn_t cpu_simd_get_hpel_sad_fn(void)
     return fn;
 }
 
-static bool me_parse_strict_long(const char *s, long min_val, long max_val, long *out)
-{
-    if (!s || !out) return false;
-    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
-    if (*s == '\0') return false;
-    errno = 0;
-    char *end = NULL;
-    long v = strtol(s, &end, 10);
-    if (end == s || errno != 0) return false;
-    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
-    if (*end != '\0' || v < min_val || v > max_val) return false;
-    *out = v;
-    return true;
-}
-
 uint32_t cpu_simd_sad_16x16(const uint8_t *src, int src_stride,
                             const uint8_t *ref, int ref_stride)
 {
     sad_16x16_fn_t fn = cpu_simd_get_sad_fn();
     return fn(src, src_stride, ref, ref_stride);
-}
-
-static int get_cmdline_threads(void)
-{
-#if defined(__linux__)
-    static int cached_threads = -1;
-    if (cached_threads != -1) return cached_threads;
-
-    FILE *f = fopen("/proc/self/cmdline", "rb");
-    if (!f) {
-        cached_threads = 0;
-        return 0;
-    }
-
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    if (n == 0) {
-        cached_threads = 0;
-        return 0;
-    }
-    buf[n] = '\0';
-
-    size_t pos = 0;
-    while (pos < n) {
-        const char *arg = buf + pos;
-        size_t len = strlen(arg);
-
-        if ((strcmp(arg, "-threads") == 0 || strcmp(arg, "--threads") == 0 ||
-             strcmp(arg, "-slices") == 0 || strcmp(arg, "--slices") == 0) && (pos + len + 1 < n)) {
-            const char *val = buf + pos + len + 1;
-            long t = 0;
-            if (me_parse_strict_long(val, 1, 16, &t)) {
-                cached_threads = (int)t;
-                return cached_threads;
-            }
-        } else if (strncmp(arg, "-threads=", 9) == 0 || strncmp(arg, "--threads=", 10) == 0) {
-            const char *val = strchr(arg, '=') + 1;
-            long t = 0;
-            if (me_parse_strict_long(val, 1, 16, &t)) {
-                cached_threads = (int)t;
-                return cached_threads;
-            }
-        } else if (strncmp(arg, "-slices=", 8) == 0 || strncmp(arg, "--slices=", 9) == 0) {
-            const char *val = strchr(arg, '=') + 1;
-            long t = 0;
-            if (me_parse_strict_long(val, 1, 16, &t)) {
-                cached_threads = (int)t;
-                return cached_threads;
-            }
-        }
-        pos += len + 1;
-    }
-    cached_threads = 0;
-#endif
-    return 0;
 }
 
 void cpu_simd_me_config_init(cpu_simd_me_config_t *cfg, uint32_t width, uint32_t height)
@@ -329,9 +259,9 @@ void cpu_simd_me_config_init(cpu_simd_me_config_t *cfg, uint32_t width, uint32_t
     if (!env_threads) env_threads = getenv("BC250_CPU_THREADS");
     if (env_threads && *env_threads) {
         long t = 0;
-        if (me_parse_strict_long(env_threads, 1, 16, &t)) cfg->num_threads = (int)t;
+        if (bc250_parse_strict_long(env_threads, 1, 16, &t)) cfg->num_threads = (int)t;
     }
-    int cmd_t = get_cmdline_threads();
+    int cmd_t = bc250_cmdline_threads(16);
     if (cmd_t > 0 && cmd_t <= 16) cfg->num_threads = cmd_t;
 #if defined(__linux__)
     if (program_invocation_short_name) {
@@ -356,7 +286,7 @@ void cpu_simd_me_config_init(cpu_simd_me_config_t *cfg, uint32_t width, uint32_t
         int idx = 0;
         while (token && idx < 2) {
             long c = 0;
-            if (me_parse_strict_long(token, 0, 255, &c)) {
+            if (bc250_parse_strict_long(token, 0, 255, &c)) {
                 cfg->core_ids[idx++] = (int)c;
             }
             token = strtok_r(NULL, ",", &saveptr);
@@ -408,7 +338,7 @@ int cpu_simd_me_search_frame(const uint8_t *src_y, int src_pitch,
     if (max_rad > 16) max_rad = 16;
 
     int threads = (cfg && cfg->num_threads > 0) ? cfg->num_threads : 4;
-    int cmd_t = get_cmdline_threads();
+    int cmd_t = bc250_cmdline_threads(16);
     if (cmd_t > 0 && cmd_t <= 16) threads = cmd_t;
 #if defined(__linux__)
     if (program_invocation_short_name &&

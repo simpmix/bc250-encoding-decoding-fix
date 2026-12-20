@@ -14,6 +14,7 @@
 #endif
 
 #include "va_backend.h"
+#include "bc250_env.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,21 +43,6 @@ extern char *program_invocation_short_name;
 #define BC250_MAX_DECODE_SIDE 16384
 #define BC250_MAX_DECODE_SAMPLES 35651584
 
-static int parse_cqp_env(void)
-{
-    const char *cqp_env = getenv("BC250_CQP");
-    if (!cqp_env) return 0;
-    while (*cqp_env == ' ' || *cqp_env == '\t') cqp_env++;
-    if (*cqp_env == '\0') return 0;
-    errno = 0;
-    char *end = NULL;
-    long v = strtol(cqp_env, &end, 10);
-    if (end == cqp_env || errno != 0) return 0;
-    while (*end == ' ' || *end == '\t') end++;
-    if (*end != '\0' || v < 1 || v > 51) return 0;
-    return (int)v;
-}
-
 /* Only the HEVC decoder has been taken there - the conformance suite has
  * pictures up to 8440 samples on a side. The H.264 one has not, so it
  * keeps the old limit until something proves it. */
@@ -79,62 +65,6 @@ static bool is_steam_caller(void)
 #else
     return false;
 #endif
-}
-
-static int get_cmdline_threads(void)
-{
-#if defined(__linux__)
-    static int cached_threads = -1;
-    if (cached_threads != -1) return cached_threads;
-
-    FILE *f = fopen("/proc/self/cmdline", "rb");
-    if (!f) {
-        cached_threads = 0;
-        return 0;
-    }
-
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    if (n == 0) {
-        cached_threads = 0;
-        return 0;
-    }
-    buf[n] = '\0';
-
-    size_t pos = 0;
-    while (pos < n) {
-        const char *arg = buf + pos;
-        size_t len = strlen(arg);
-
-        if ((strcmp(arg, "-threads") == 0 || strcmp(arg, "--threads") == 0 ||
-             strcmp(arg, "-slices") == 0 || strcmp(arg, "--slices") == 0) && (pos + len + 1 < n)) {
-            const char *val = buf + pos + len + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        } else if (strncmp(arg, "-threads=", 9) == 0 || strncmp(arg, "--threads=", 10) == 0) {
-            const char *val = strchr(arg, '=') + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        } else if (strncmp(arg, "-slices=", 8) == 0 || strncmp(arg, "--slices=", 9) == 0) {
-            const char *val = strchr(arg, '=') + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        }
-        pos += len + 1;
-    }
-    cached_threads = 0;
-#endif
-    return 0;
 }
 
 static bc250_driver_data* get_driver_data(VADriverContextP ctx) {
@@ -810,11 +740,11 @@ VAStatus bc250_CreateContext(VADriverContextP ctx, VAConfigID config_id, int pic
                     if (c->h264_enc) {
                         int def_slices = is_steam_caller() ? 1 : 4;
                         const char *s_env = getenv("BC250_SLICES_PER_FRAME");
-                        if (s_env) {
-                            int s = atoi(s_env);
-                            if (s >= 1 && s <= 16) def_slices = s;
+                        long parsed_slices = 0;
+                        if (s_env && bc250_parse_strict_long(s_env, 1, 16, &parsed_slices)) {
+                            def_slices = (int)parsed_slices;
                         } else {
-                            int cmd_t = get_cmdline_threads();
+                            int cmd_t = bc250_cmdline_threads(16);
                             if (cmd_t >= 1 && cmd_t <= 16) def_slices = cmd_t;
                             else if (picture_width < 1280 && picture_height < 720) def_slices = 1;
                         }
@@ -1431,7 +1361,7 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                     if (pic->pic_fields.bits.idr_pic_flag) {
                         h264_encoder_force_idr(c->h264_enc);
                     }
-                    int qp = parse_cqp_env();
+                    int qp = (int)bc250_env_long("BC250_CQP", 1, 51, 0);
                     if (qp == 0 && h264_encoder_get_rc_mode(c->h264_enc) == RC_CQP) {
                         qp = pic->pic_init_qp;
                     }
@@ -1446,7 +1376,7 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                     if (pic->pic_fields.bits.idr_pic_flag || pic->nal_unit_type == 19 || pic->nal_unit_type == 20) {
                         hevc_encoder_set_force_idr(c->hevc_enc);
                     }
-                    int qp = parse_cqp_env();
+                    int qp = (int)bc250_env_long("BC250_CQP", 1, 51, 0);
                     if (qp == 0 && hevc_encoder_get_rc_mode(c->hevc_enc) == RC_CQP) {
                         qp = pic->pic_init_qp;
                     }
@@ -2662,11 +2592,11 @@ VAStatus bc250_Initialize(VADriverContextP ctx, int *major_version, int *minor_v
         }
     }
 #endif
-    int cmd_t = get_cmdline_threads();
+    int cmd_t = bc250_cmdline_threads(16);
     if (cmd_t > 0 && cmd_t <= 16) def_threads = cmd_t;
     if (max_t && *max_t) {
-        int v = atoi(max_t);
-        if (v > 0 && v <= 16) def_threads = v;
+        long v = 0;
+        if (bc250_parse_strict_long(max_t, 1, 16, &v)) def_threads = (int)v;
     }
     omp_set_num_threads(def_threads);
 #endif

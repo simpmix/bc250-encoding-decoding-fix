@@ -36,6 +36,7 @@ extern char *program_invocation_short_name;
 #include "dynamic_governor.h"
 #include "telemetry.h"
 #include "encoder_h264.h"
+#include "bc250_env.h"
 #ifdef BC250_HAVE_X264
 #include "encoder_x264.h"
 #endif
@@ -303,12 +304,7 @@ static void manage_dpb(h264_encoder_t *encoder, int new_frame_num, int new_poc)
  * paths are handed.
  */
 static int apply_qp_override(int qp) {
-    const char *force_qp_env = getenv("BC250_FORCE_QP");
-    if (force_qp_env) {
-        int forced = atoi(force_qp_env);
-        if (forced >= 0 && forced <= 51) return forced;
-    }
-    return qp;
+    return (int)bc250_env_long("BC250_FORCE_QP", 0, 51, qp);
 }
 
 /*
@@ -1723,75 +1719,21 @@ static void encode_mb_p16x16_cabac(cabac_engine_t *cb, h264_encoder_t *encoder,
     }
 }
 
-static int get_cmdline_threads(void)
-{
-#if defined(__linux__)
-    static int cached_threads = -1;
-    if (cached_threads != -1) return cached_threads;
-
-    FILE *f = fopen("/proc/self/cmdline", "rb");
-    if (!f) {
-        cached_threads = 0;
-        return 0;
-    }
-
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    if (n == 0) {
-        cached_threads = 0;
-        return 0;
-    }
-    buf[n] = '\0';
-
-    size_t pos = 0;
-    while (pos < n) {
-        const char *arg = buf + pos;
-        size_t len = strlen(arg);
-
-        if ((strcmp(arg, "-threads") == 0 || strcmp(arg, "--threads") == 0 ||
-             strcmp(arg, "-slices") == 0 || strcmp(arg, "--slices") == 0) && (pos + len + 1 < n)) {
-            const char *val = buf + pos + len + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        } else if (strncmp(arg, "-threads=", 9) == 0 || strncmp(arg, "--threads=", 10) == 0) {
-            const char *val = strchr(arg, '=') + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        } else if (strncmp(arg, "-slices=", 8) == 0 || strncmp(arg, "--slices=", 9) == 0) {
-            const char *val = strchr(arg, '=') + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
-                return cached_threads;
-            }
-        }
-        pos += len + 1;
-    }
-    cached_threads = 0;
-#endif
-    return 0;
-}
-
 static int get_default_slice_threads(int num_slices) {
     const char *env_threads = getenv("BC250_MAX_CPU_THREADS");
     if (!env_threads) env_threads = getenv("BC250_THREADS");
     if (!env_threads) env_threads = getenv("BC250_CPU_THREADS");
     if (env_threads) {
-        int t = atoi(env_threads);
-        if (t >= 1 && t <= 16) return (num_slices < t) ? num_slices : t;
+        long t = 0;
+        if (bc250_parse_strict_long(env_threads, 1, 16, &t)) {
+            return (num_slices < (int)t) ? num_slices : (int)t;
+        }
     }
     const char *env_no_omp = getenv("BC250_DISABLE_OPENMP");
     if (env_no_omp && (strcmp(env_no_omp, "0") != 0 && strcmp(env_no_omp, "false") != 0)) {
         return 1;
     }
-    int cmd_t = get_cmdline_threads();
+    int cmd_t = bc250_cmdline_threads(16);
     if (cmd_t >= 1 && cmd_t <= 16) {
         return (num_slices < cmd_t) ? num_slices : cmd_t;
     }
@@ -1883,11 +1825,11 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
     encoder->last_gpu_slot = -1;
     encoder->num_slices = 1;
     const char *slice_env = getenv("BC250_SLICES_PER_FRAME");
-    if (slice_env) {
-        int s = atoi(slice_env);
-        if (s >= 1 && s <= 16) encoder->num_slices = s;
+    long parsed_slices = 0;
+    if (slice_env && bc250_parse_strict_long(slice_env, 1, 16, &parsed_slices)) {
+        encoder->num_slices = (int)parsed_slices;
     } else {
-        int cmd_t = get_cmdline_threads();
+        int cmd_t = bc250_cmdline_threads(16);
         if (cmd_t >= 1 && cmd_t <= 16) {
             encoder->num_slices = cmd_t;
         } else {
@@ -1895,8 +1837,8 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
             if (!env_threads) env_threads = getenv("BC250_THREADS");
             if (!env_threads) env_threads = getenv("BC250_CPU_THREADS");
             if (env_threads) {
-                int t = atoi(env_threads);
-                if (t >= 1 && t <= 16) encoder->num_slices = t;
+                long t = 0;
+                if (bc250_parse_strict_long(env_threads, 1, 16, &t)) encoder->num_slices = (int)t;
             }
 #if defined(__linux__)
             else if (program_invocation_short_name &&
