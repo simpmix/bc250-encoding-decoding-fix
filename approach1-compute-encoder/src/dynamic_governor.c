@@ -10,10 +10,37 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <math.h>
 #include "dynamic_governor.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+static bool gov_parse_env_long(const char *name, long min_val, long max_val, long *out)
+{
+    const char *env = getenv(name);
+    if (!env || !*env) return false;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || v < min_val || v > max_val)
+        return false;
+    *out = v;
+    return true;
+}
+
+static bool gov_parse_env_double(const char *name, double min_val, double *out)
+{
+    const char *env = getenv(name);
+    if (!env || !*env) return false;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(env, &end);
+    if (errno != 0 || end == env || *end != '\0' || !isfinite(v) || v <= min_val)
+        return false;
+    *out = v;
+    return true;
+}
 
 #if defined(__linux__)
 extern char *program_invocation_short_name;
@@ -98,20 +125,18 @@ void dynamic_governor_init(dynamic_governor_t *gov)
     }
 #endif
 
-    const char *env_t1 = getenv("BC250_GOVERNOR_TIER1_MS");
-    if (env_t1) {
-        double v = atof(env_t1);
-        if (v > 0) { gov->tier1_threshold_ms = v; gov->tier1_overridden = true; }
+    double env_ms = 0.0;
+    if (gov_parse_env_double("BC250_GOVERNOR_TIER1_MS", 0.0, &env_ms)) {
+        gov->tier1_threshold_ms = env_ms;
+        gov->tier1_overridden = true;
     }
-    const char *env_t2 = getenv("BC250_GOVERNOR_TIER2_MS");
-    if (env_t2) {
-        double v = atof(env_t2);
-        if (v > 0) { gov->tier2_threshold_ms = v; gov->tier2_overridden = true; }
+    if (gov_parse_env_double("BC250_GOVERNOR_TIER2_MS", 0.0, &env_ms)) {
+        gov->tier2_threshold_ms = env_ms;
+        gov->tier2_overridden = true;
     }
-    const char *env_t3 = getenv("BC250_GOVERNOR_TIER3_MS");
-    if (env_t3) {
-        double v = atof(env_t3);
-        if (v > 0) { gov->tier3_threshold_ms = v; gov->tier3_overridden = true; }
+    if (gov_parse_env_double("BC250_GOVERNOR_TIER3_MS", 0.0, &env_ms)) {
+        gov->tier3_threshold_ms = env_ms;
+        gov->tier3_overridden = true;
     }
 
     const char *env_enable = getenv("BC250_GOVERNOR_ENABLE");
@@ -129,38 +154,30 @@ void dynamic_governor_init(dynamic_governor_t *gov)
         gov->cpu_offload_enabled = false;
     }
 
-    const char *env_hyst = getenv("BC250_GOVERNOR_HYSTERESIS");
-    if (env_hyst) {
-        int h = atoi(env_hyst);
-        if (h > 0) gov->step_down_hysteresis = (uint32_t)h;
+    long parsed = 0;
+    if (gov_parse_env_long("BC250_GOVERNOR_HYSTERESIS", 1, 1000000, &parsed)) {
+        gov->step_down_hysteresis = (uint32_t)parsed;
     }
 
     /* Dwell before entering the CPU offload tier. 0 disables the gate, which
      * is the right default everywhere but a live stream: it exists to stop a
      * single bad frame changing the per-frame work mix, and an offline
      * transcode has no such thing as a bad frame. */
-    const char *env_dwell = getenv("BC250_GOVERNOR_DWELL_FRAMES");
-    if (env_dwell) {
-        int d = atoi(env_dwell);
-        if (d >= 0) gov->min_dwell_frames = (uint32_t)d;
+    if (gov_parse_env_long("BC250_GOVERNOR_DWELL_FRAMES", 0, 1000000, &parsed)) {
+        gov->min_dwell_frames = (uint32_t)parsed;
     }
 
-    const char *env_force = getenv("BC250_FORCE_TIER");
-    if (env_force) {
-        int ft = atoi(env_force);
-        if (ft >= 0 && ft <= 3) {
-            gov->forced_tier = ft;
-            gov->current_tier = (governor_tier_t)ft;
-        }
+    if (gov_parse_env_long("BC250_FORCE_TIER", 0, 3, &parsed)) {
+        gov->forced_tier = (int)parsed;
+        gov->current_tier = (governor_tier_t)parsed;
     }
 
     const char *env_stats = getenv("BC250_GOVERNOR_STATS");
     if (env_stats) {
         if (strcmp(env_stats, "1") == 0 || strcmp(env_stats, "true") == 0) {
             gov->stats_log_interval = 60; /* Log telemetry every 60 frames (~1 sec at 60fps) */
-        } else {
-            int interval = atoi(env_stats);
-            if (interval > 0) gov->stats_log_interval = interval;
+        } else if (gov_parse_env_long("BC250_GOVERNOR_STATS", 1, 1000000, &parsed)) {
+            gov->stats_log_interval = (int)parsed;
         }
     }
 }
@@ -215,8 +232,14 @@ governor_tier_t dynamic_governor_update(dynamic_governor_t *gov, double gpu_late
         return GOV_TIER_0_GPU_FULL;
     }
 
-    if (gpu_latency_ms < 0.0) {
+    if (!isfinite(gpu_latency_ms) || gpu_latency_ms < 0.0) {
         gpu_latency_ms = 0.0;
+    }
+    if (gpu_latency_ms > gov->peak_latency_ms) {
+        gov->peak_latency_ms = gpu_latency_ms;
+    }
+    if (gov->frame_deadline_ms > 0.0 && gpu_latency_ms > gov->frame_deadline_ms) {
+        gov->deadline_misses++;
     }
 
     double latency_velocity = (gov->last_latency_ms > 0.0) ? (gpu_latency_ms - gov->last_latency_ms) : 0.0;
@@ -364,6 +387,8 @@ void dynamic_governor_reset(dynamic_governor_t *gov)
     gov->stable_frames_count = 0;
     gov->frames_in_tier = 0;
     gov->dropped_frames_prevented = 0;
+    gov->deadline_misses = 0;
+    gov->peak_latency_ms = 0.0;
     gov->current_tier = (gov->forced_tier >= 0) ? (governor_tier_t)gov->forced_tier : GOV_TIER_0_GPU_FULL;
 }
 
@@ -422,4 +447,6 @@ void dynamic_governor_get_stats(const dynamic_governor_t *gov, governor_stats_t 
     out_stats->current_tier = gov->current_tier;
     out_stats->frame_deadline_ms = gov->frame_deadline_ms;
     out_stats->dropped_frames_prevented = gov->dropped_frames_prevented;
+    out_stats->deadline_misses = gov->deadline_misses;
+    out_stats->peak_latency_ms = gov->peak_latency_ms;
 }

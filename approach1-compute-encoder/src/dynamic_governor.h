@@ -34,6 +34,8 @@ typedef struct {
     governor_tier_t current_tier;
     double frame_deadline_ms;      /* Real-time frame deadline: 16.67ms (60fps), 8.33ms (120fps), etc. */
     uint32_t dropped_frames_prevented;
+    uint32_t deadline_misses;      /* Frames whose GPU latency exceeded frame_deadline_ms */
+    double peak_latency_ms;        /* Highest observed latency since init/reset */
 } governor_stats_t;
 
 typedef struct {
@@ -56,6 +58,8 @@ typedef struct {
     bool tier3_overridden;
     bool predictive_pacing_enabled; /* Predictive velocity-aware contention pacing */
     uint32_t dropped_frames_prevented;
+    uint32_t deadline_misses;      /* Frames exceeding frame_deadline_ms */
+    double peak_latency_ms;        /* Highest observed latency since init/reset */
     uint32_t step_down_hysteresis; /* Default: 4 frames */
     /* Minimum frames a tier must have been held before the governor may move
      * *up* into the CPU offload tier. Default 0 (no dwell) generally, 8 for a
