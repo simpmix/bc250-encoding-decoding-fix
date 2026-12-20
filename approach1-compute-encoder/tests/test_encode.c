@@ -134,6 +134,28 @@ static void test_rate_control_cqp_and_vbr(void) {
     assert(rc_bad_min.qp_min == 18);
     test_setenv("BC250_QP_MIN", NULL);
 
+    /* At 1440p30 the unbiased estimate used to start both targets at
+     * the floor. Check initialisation and an in-session bandwidth change. */
+    rate_control_t high = {0};
+    rc_init(&high, RC_VBR, 31000000, 30.0, 2560, 1440);
+    int qp31 = high.base_qp;
+    rc_update_bitrate(&high, 62000000, 2560, 1440);
+    assert(high.base_qp < qp31 && high.base_qp > high.qp_min);
+    assert(high.current_qp == high.base_qp);
+    int qp62 = high.base_qp;
+    rc_init(&high, RC_VBR, 62000000, 30.0, 2560, 1440);
+    assert(high.base_qp == qp62);
+    high.buffer_fullness = 0;
+    assert(rc_get_frame_qp(&high, 0) == high.qp_min);
+
+    test_setenv("BC250_QP_MIN", "1");
+    rc_init(&high, RC_LOW_LATENCY, 160000000, 30.0, 2560, 1440);
+    assert(high.qp_min == 1 && high.base_qp >= 1 && high.base_qp < 12);
+    test_setenv("BC250_QP_MIN", NULL);
+    high.qp_bias = 12;
+    rc_init(&high, RC_CBR, 31000000, 30.0, 2560, 1440);
+    assert(high.base_qp == 20); /* default H.264 bias stays above the knee */
+
     /* Test h264_encoder_set_rc_mode and h264_encoder_set_qp */
     h264_encoder_t *enc = h264_encoder_create(NULL, 1920, 1080, 60, 5000000, PROFILE_BASELINE);
     assert(enc != NULL);
