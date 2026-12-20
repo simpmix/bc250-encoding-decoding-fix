@@ -68,6 +68,42 @@ static uint32_t cpu_simd_sad_16x16_avx2(const uint8_t *src, int src_stride,
     uint32_t b = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(sum128, 8));
     return a + b;
 }
+
+__attribute__((target("avx2")))
+static uint32_t cpu_simd_hpel_sad_16x16_avx2(const uint8_t *src, int src_stride,
+                                             const uint8_t *r0, const uint8_t *r1,
+                                             int ref_stride)
+{
+    __m256i acc0 = _mm256_setzero_si256();
+    __m256i acc1 = _mm256_setzero_si256();
+    for (int r = 0; r < 16; r += 4) {
+        __m128i s0 = _mm_loadu_si128((const __m128i *)(src + r * src_stride));
+        __m128i s1 = _mm_loadu_si128((const __m128i *)(src + (r + 1) * src_stride));
+        __m128i p00 = _mm_loadu_si128((const __m128i *)(r0 + r * ref_stride));
+        __m128i p01 = _mm_loadu_si128((const __m128i *)(r0 + (r + 1) * ref_stride));
+        __m128i p10 = _mm_loadu_si128((const __m128i *)(r1 + r * ref_stride));
+        __m128i p11 = _mm_loadu_si128((const __m128i *)(r1 + (r + 1) * ref_stride));
+        __m256i interp0 = _mm256_avg_epu8(_mm256_set_m128i(p01, p00),
+                                          _mm256_set_m128i(p11, p10));
+        acc0 = _mm256_add_epi64(acc0, _mm256_sad_epu8(_mm256_set_m128i(s1, s0), interp0));
+
+        __m128i s2 = _mm_loadu_si128((const __m128i *)(src + (r + 2) * src_stride));
+        __m128i s3 = _mm_loadu_si128((const __m128i *)(src + (r + 3) * src_stride));
+        __m128i p02 = _mm_loadu_si128((const __m128i *)(r0 + (r + 2) * ref_stride));
+        __m128i p03 = _mm_loadu_si128((const __m128i *)(r0 + (r + 3) * ref_stride));
+        __m128i p12 = _mm_loadu_si128((const __m128i *)(r1 + (r + 2) * ref_stride));
+        __m128i p13 = _mm_loadu_si128((const __m128i *)(r1 + (r + 3) * ref_stride));
+        __m256i interp1 = _mm256_avg_epu8(_mm256_set_m128i(p03, p02),
+                                          _mm256_set_m128i(p13, p12));
+        acc1 = _mm256_add_epi64(acc1, _mm256_sad_epu8(_mm256_set_m128i(s3, s2), interp1));
+    }
+    __m256i acc = _mm256_add_epi64(acc0, acc1);
+    __m128i sum128 = _mm_add_epi64(_mm256_castsi256_si128(acc),
+                                   _mm256_extracti128_si256(acc, 1));
+    uint32_t a = (uint32_t)_mm_cvtsi128_si32(sum128);
+    uint32_t b = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(sum128, 8));
+    return a + b;
+}
 #endif
 
 #if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
@@ -83,6 +119,29 @@ static uint32_t cpu_simd_sad_16x16_sse2(const uint8_t *src, int src_stride,
         __m128i r1 = _mm_loadu_si128((const __m128i *)(ref + (r + 1) * ref_stride));
         acc0 = _mm_add_epi32(acc0, _mm_sad_epu8(s0, r0));
         acc1 = _mm_add_epi32(acc1, _mm_sad_epu8(s1, r1));
+    }
+    __m128i acc = _mm_add_epi32(acc0, acc1);
+    uint32_t lo = (uint32_t)_mm_cvtsi128_si32(acc);
+    uint32_t hi = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(acc, 8));
+    return lo + hi;
+}
+
+static uint32_t cpu_simd_hpel_sad_16x16_sse2(const uint8_t *src, int src_stride,
+                                             const uint8_t *r0, const uint8_t *r1,
+                                             int ref_stride)
+{
+    __m128i acc0 = _mm_setzero_si128();
+    __m128i acc1 = _mm_setzero_si128();
+    for (int r = 0; r < 16; r += 2) {
+        __m128i s0 = _mm_loadu_si128((const __m128i *)(src + r * src_stride));
+        __m128i p00 = _mm_loadu_si128((const __m128i *)(r0 + r * ref_stride));
+        __m128i p10 = _mm_loadu_si128((const __m128i *)(r1 + r * ref_stride));
+        acc0 = _mm_add_epi32(acc0, _mm_sad_epu8(s0, _mm_avg_epu8(p00, p10)));
+
+        __m128i s1 = _mm_loadu_si128((const __m128i *)(src + (r + 1) * src_stride));
+        __m128i p01 = _mm_loadu_si128((const __m128i *)(r0 + (r + 1) * ref_stride));
+        __m128i p11 = _mm_loadu_si128((const __m128i *)(r1 + (r + 1) * ref_stride));
+        acc1 = _mm_add_epi32(acc1, _mm_sad_epu8(s1, _mm_avg_epu8(p01, p11)));
     }
     __m128i acc = _mm_add_epi32(acc0, acc1);
     uint32_t lo = (uint32_t)_mm_cvtsi128_si32(acc);
@@ -109,28 +168,89 @@ static uint32_t cpu_simd_sad_16x16_scalar(const uint8_t *src, int src_stride,
     return sad;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static uint32_t cpu_simd_hpel_sad_16x16_scalar(const uint8_t *src, int src_stride,
+                                               const uint8_t *r0, const uint8_t *r1,
+                                               int ref_stride)
+{
+    uint32_t sad = 0;
+    for (int r = 0; r < 16; r++) {
+        const uint8_t *s = src + r * src_stride;
+        const uint8_t *p0 = r0 + r * ref_stride;
+        const uint8_t *p1 = r1 + r * ref_stride;
+        for (int c = 0; c < 16; c++) {
+            uint8_t interp = (uint8_t)(((uint32_t)p0[c] + (uint32_t)p1[c] + 1u) >> 1);
+            int d = (int)s[c] - (int)interp;
+            sad += (uint32_t)(d < 0 ? -d : d);
+        }
+    }
+    return sad;
+}
+
 typedef uint32_t (*sad_16x16_fn_t)(const uint8_t *src, int src_stride,
                                    const uint8_t *ref, int ref_stride);
+typedef uint32_t (*hpel_sad_16x16_fn_t)(const uint8_t *src, int src_stride,
+                                        const uint8_t *r0, const uint8_t *r1,
+                                        int ref_stride);
 
 static sad_16x16_fn_t g_sad_fn = NULL;
+static hpel_sad_16x16_fn_t g_hpel_sad_fn = NULL;
 
 static inline sad_16x16_fn_t cpu_simd_get_sad_fn(void)
 {
-    if (g_sad_fn) {
-        return g_sad_fn;
-    }
+    sad_16x16_fn_t fn = __atomic_load_n(&g_sad_fn, __ATOMIC_RELAXED);
+    if (fn) return fn;
 #if defined(HAS_AVX2_KRNL)
     if (__builtin_cpu_supports("avx2")) {
-        g_sad_fn = cpu_simd_sad_16x16_avx2;
-        return g_sad_fn;
+        fn = cpu_simd_sad_16x16_avx2;
+        __atomic_store_n(&g_sad_fn, fn, __ATOMIC_RELAXED);
+        return fn;
     }
 #endif
 #if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-    g_sad_fn = cpu_simd_sad_16x16_sse2;
+    fn = cpu_simd_sad_16x16_sse2;
 #else
-    g_sad_fn = cpu_simd_sad_16x16_scalar;
+    fn = cpu_simd_sad_16x16_scalar;
 #endif
-    return g_sad_fn;
+    __atomic_store_n(&g_sad_fn, fn, __ATOMIC_RELAXED);
+    return fn;
+}
+
+static inline hpel_sad_16x16_fn_t cpu_simd_get_hpel_sad_fn(void)
+{
+    hpel_sad_16x16_fn_t fn = __atomic_load_n(&g_hpel_sad_fn, __ATOMIC_RELAXED);
+    if (fn) return fn;
+#if defined(HAS_AVX2_KRNL)
+    if (__builtin_cpu_supports("avx2")) {
+        fn = cpu_simd_hpel_sad_16x16_avx2;
+        __atomic_store_n(&g_hpel_sad_fn, fn, __ATOMIC_RELAXED);
+        return fn;
+    }
+#endif
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    fn = cpu_simd_hpel_sad_16x16_sse2;
+#else
+    fn = cpu_simd_hpel_sad_16x16_scalar;
+#endif
+    __atomic_store_n(&g_hpel_sad_fn, fn, __ATOMIC_RELAXED);
+    return fn;
+}
+
+static bool me_parse_strict_long(const char *s, long min_val, long max_val, long *out)
+{
+    if (!s || !out) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    if (*s == '\0') return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || errno != 0) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
+    if (*end != '\0' || v < min_val || v > max_val) return false;
+    *out = v;
+    return true;
 }
 
 uint32_t cpu_simd_sad_16x16(const uint8_t *src, int src_stride,
@@ -169,23 +289,23 @@ static int get_cmdline_threads(void)
         if ((strcmp(arg, "-threads") == 0 || strcmp(arg, "--threads") == 0 ||
              strcmp(arg, "-slices") == 0 || strcmp(arg, "--slices") == 0) && (pos + len + 1 < n)) {
             const char *val = buf + pos + len + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
+            long t = 0;
+            if (me_parse_strict_long(val, 1, 16, &t)) {
+                cached_threads = (int)t;
                 return cached_threads;
             }
         } else if (strncmp(arg, "-threads=", 9) == 0 || strncmp(arg, "--threads=", 10) == 0) {
             const char *val = strchr(arg, '=') + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
+            long t = 0;
+            if (me_parse_strict_long(val, 1, 16, &t)) {
+                cached_threads = (int)t;
                 return cached_threads;
             }
         } else if (strncmp(arg, "-slices=", 8) == 0 || strncmp(arg, "--slices=", 9) == 0) {
             const char *val = strchr(arg, '=') + 1;
-            int t = atoi(val);
-            if (t >= 1 && t <= 16) {
-                cached_threads = t;
+            long t = 0;
+            if (me_parse_strict_long(val, 1, 16, &t)) {
+                cached_threads = (int)t;
                 return cached_threads;
             }
         }
@@ -208,8 +328,8 @@ void cpu_simd_me_config_init(cpu_simd_me_config_t *cfg, uint32_t width, uint32_t
     if (!env_threads) env_threads = getenv("BC250_THREADS");
     if (!env_threads) env_threads = getenv("BC250_CPU_THREADS");
     if (env_threads && *env_threads) {
-        int t = atoi(env_threads);
-        if (t > 0 && t <= 16) cfg->num_threads = t;
+        long t = 0;
+        if (me_parse_strict_long(env_threads, 1, 16, &t)) cfg->num_threads = (int)t;
     }
     int cmd_t = get_cmdline_threads();
     if (cmd_t > 0 && cmd_t <= 16) cfg->num_threads = cmd_t;
@@ -231,14 +351,15 @@ void cpu_simd_me_config_init(cpu_simd_me_config_t *cfg, uint32_t width, uint32_t
         char buf[64];
         strncpy(buf, env_cores, sizeof(buf) - 1);
         buf[sizeof(buf) - 1] = '\0';
-        char *token = strtok(buf, ",");
+        char *saveptr = NULL;
+        char *token = strtok_r(buf, ",", &saveptr);
         int idx = 0;
         while (token && idx < 2) {
-            int c = atoi(token);
-            if (c >= 0 && c < 256) {
-                cfg->core_ids[idx++] = c;
+            long c = 0;
+            if (me_parse_strict_long(token, 0, 255, &c)) {
+                cfg->core_ids[idx++] = (int)c;
             }
-            token = strtok(NULL, ",");
+            token = strtok_r(NULL, ",", &saveptr);
         }
     }
 }
@@ -278,7 +399,7 @@ int cpu_simd_me_search_frame(const uint8_t *src_y, int src_pitch,
                              gpu_mv_t *out_mvs,
                              const cpu_simd_me_config_t *cfg)
 {
-    if (!src_y || !ref_y || !out_mvs) return -1;
+    if (!src_y || !ref_y || !out_mvs || width == 0 || height == 0) return -1;
 
     uint32_t width_mbs = (width + 15) / 16;
     uint32_t height_mbs = (height + 15) / 16;
@@ -304,10 +425,11 @@ int cpu_simd_me_search_frame(const uint8_t *src_y, int src_pitch,
         { 1,  1}, {-1, -1}, { 1, -1}, {-1,  1}
     };
     const uint32_t lambda_motion = 5;
-    const int max_x = (int)(width_mbs * 16);
-    const int max_y = (int)(height_mbs * 16);
+    const int max_x = (int)width;
+    const int max_y = (int)height;
 
     sad_16x16_fn_t sad_fn = cpu_simd_get_sad_fn();
+    hpel_sad_16x16_fn_t hpel_sad_fn = cpu_simd_get_hpel_sad_fn();
 
 #ifdef _OPENMP
 #pragma omp parallel num_threads(threads) if(threads > 1)
@@ -322,6 +444,15 @@ int cpu_simd_me_search_frame(const uint8_t *src_y, int src_pitch,
             uint32_t mb_idx = (uint32_t)mby * width_mbs + (uint32_t)mbx;
             int px = mbx * 16;
             int py = mby * 16;
+
+            /* Guard unpadded right/bottom edge macroblocks (e.g. 1920x1080 height=1080 < 1088) */
+            if (px + 16 > max_x || py + 16 > max_y) {
+                out_mvs[mb_idx].mvx = 0;
+                out_mvs[mb_idx].mvy = 0;
+                out_mvs[mb_idx].sad = 0;
+                out_mvs[mb_idx]._pad = 0;
+                continue;
+            }
 
             const uint8_t *curr_mb = src_y + py * src_pitch + px;
             const uint8_t *ref_mb_zero = ref_y + py * ref_pitch + px;
@@ -415,70 +546,30 @@ int cpu_simd_me_search_frame(const uint8_t *src_y, int src_pitch,
                 int int_y = best_mv.y;
                 int base_x = px + int_x;
                 int base_y = py + int_y;
-                if (base_x > 0 && base_x + 17 < max_x && base_y > 0 && base_y + 17 < max_y) {
+                if (base_x > 0 && base_x + 17 <= max_x && base_y > 0 && base_y + 17 <= max_y) {
                     const int hpel_off[4][2] = { {2, 0}, {-2, 0}, {0, 2}, {0, -2} };
                     int best_sub_x = 0;
                     int best_sub_y = 0;
-                    uint32_t lowest_sad = best_cost;
+                    uint32_t mv_cost = lambda_motion * (uint32_t)(abs(int_x) + abs(int_y));
+                    uint32_t best_hpel_cost = best_cost;
 
+                    const uint8_t *r0 = ref_y + base_y * ref_pitch + base_x;
                     for (int h = 0; h < 4; h++) {
                         int sx = hpel_off[h][0];
                         int sy = hpel_off[h][1];
-                        uint32_t sad = 0;
-                        if (sx != 0) {
-                            int shift = (sx > 0) ? 1 : -1;
-                            const uint8_t *r0 = ref_y + base_y * ref_pitch + base_x;
-                            const uint8_t *r1 = r0 + shift;
-                            for (int r = 0; r < 16; r++) {
-                                const uint8_t *s = curr_mb + r * src_pitch;
-                                const uint8_t *p0 = r0 + r * ref_pitch;
-                                const uint8_t *p1 = r1 + r * ref_pitch;
-#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-                                __m128i v0 = _mm_loadu_si128((const __m128i *)p0);
-                                __m128i v1 = _mm_loadu_si128((const __m128i *)p1);
-                                __m128i vs = _mm_loadu_si128((const __m128i *)s);
-                                __m128i interp = _mm_avg_epu8(v0, v1);
-                                __m128i sad_v = _mm_sad_epu8(vs, interp);
-                                sad += (uint32_t)_mm_cvtsi128_si32(sad_v) + (uint32_t)_mm_extract_epi16(sad_v, 4);
-#else
-                                for (int c = 0; c < 16; c++) {
-                                    uint8_t interp = (uint8_t)(((uint32_t)p0[c] + (uint32_t)p1[c] + 1) >> 1);
-                                    sad += (uint32_t)abs((int)s[c] - (int)interp);
-                                }
-#endif
-                            }
-                        } else {
-                            int shift = (sy > 0) ? ref_pitch : -ref_pitch;
-                            const uint8_t *r0 = ref_y + base_y * ref_pitch + base_x;
-                            const uint8_t *r1 = r0 + shift;
-                            for (int r = 0; r < 16; r++) {
-                                const uint8_t *s = curr_mb + r * src_pitch;
-                                const uint8_t *p0 = r0 + r * ref_pitch;
-                                const uint8_t *p1 = r1 + r * ref_pitch;
-#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-                                __m128i v0 = _mm_loadu_si128((const __m128i *)p0);
-                                __m128i v1 = _mm_loadu_si128((const __m128i *)p1);
-                                __m128i vs = _mm_loadu_si128((const __m128i *)s);
-                                __m128i interp = _mm_avg_epu8(v0, v1);
-                                __m128i sad_v = _mm_sad_epu8(vs, interp);
-                                sad += (uint32_t)_mm_cvtsi128_si32(sad_v) + (uint32_t)_mm_extract_epi16(sad_v, 4);
-#else
-                                for (int c = 0; c < 16; c++) {
-                                    uint8_t interp = (uint8_t)(((uint32_t)p0[c] + (uint32_t)p1[c] + 1) >> 1);
-                                    sad += (uint32_t)abs((int)s[c] - (int)interp);
-                                }
-#endif
-                            }
-                        }
-                        if (sad < lowest_sad) {
-                            lowest_sad = sad;
+                        int shift = (sx != 0) ? ((sx > 0) ? 1 : -1)
+                                              : ((sy > 0) ? ref_pitch : -ref_pitch);
+                        uint32_t sad = hpel_sad_fn(curr_mb, src_pitch, r0, r0 + shift, ref_pitch);
+                        uint32_t hpel_cost = sad + mv_cost;
+                        if (hpel_cost < best_hpel_cost) {
+                            best_hpel_cost = hpel_cost;
                             best_sub_x = sx;
                             best_sub_y = sy;
                         }
                     }
                     qx += best_sub_x;
                     qy += best_sub_y;
-                    best_cost = lowest_sad;
+                    best_cost = best_hpel_cost;
                 }
             }
 
