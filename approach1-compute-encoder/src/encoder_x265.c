@@ -688,7 +688,7 @@ static int open_encoder(hevc_x265_t *x, const hevc_x265_config_t *cfg)
     x->param.bAnnexB = 1;
     if (x->threads > 0) {
         snprintf(x->pools_buf, sizeof(x->pools_buf), "%d", x->threads);
-        x->param.pools = x->pools_buf;
+        x->param.numaPools = x->pools_buf;
     }
 
     if (cfg->live) {
