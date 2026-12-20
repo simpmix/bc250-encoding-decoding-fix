@@ -12,6 +12,11 @@
  * library on a dev machine, per docs/performance-measurement.md's "measure
  * with the real path" rule and CLAUDE.md's cavlc_bench precedent.
  *
+ * H.264 raw mode writes zero residuals. It exercises QP feedback, but
+ * its byte count cannot measure quantization response. Use --gpu on
+ * hardware to upload the same NV12 frames to the High profile compute
+ * encoder. This still bypasses VA parameter dispatch and uses nominal drain.
+ *
  * Two things this harness can do, both against the SAME real rate
  * controller (rate_control.c, unmodified):
  *
@@ -145,9 +150,26 @@ static void summarize(run_result_t *r, frame_stat_t *fs, int n, double fps) {
 
 static int run_h264(uint32_t w, uint32_t h, double fps, int frames, int gop,
                      uint32_t bitrate, int pattern, FILE *input_file,
-                     int stomp_qp, run_result_t *out, int verbose, FILE *dump) {
-    h264_encoder_t *enc = h264_encoder_create(NULL, w, h, (uint32_t)fps, bitrate, PROFILE_BASELINE);
-    if (!enc) { fprintf(stderr, "h264_encoder_create failed\n"); return -1; }
+                     int stomp_qp, run_result_t *out, int verbose, FILE *dump, bool use_gpu) {
+    int result = -1;
+    gpu_context_t *gpu = NULL;
+    gpu_image_t image = {0};
+    gpu_memory_t memory = {0};
+    if (use_gpu) {
+        gpu = calloc(1, sizeof(*gpu));
+        if (!gpu || gpu_compute_init(gpu) != 0) {
+            free(gpu);
+            return -1;
+        }
+        if (gpu_compute_create_image(gpu, w, h, GPU_IMAGE_NV12, &image, &memory) != 0) {
+            gpu_compute_terminate(gpu);
+            free(gpu);
+            return -1;
+        }
+    }
+    h264_encoder_t *enc = h264_encoder_create(gpu, w, h, (uint32_t)fps, bitrate,
+                                               gpu ? PROFILE_HIGH : PROFILE_BASELINE);
+    if (!enc) { fprintf(stderr, "h264_encoder_create failed\n"); goto cleanup_gpu; }
     h264_encoder_set_rc_mode(enc, RC_VBR);
     h264_encoder_set_gop_size(enc, (uint32_t)gop);
     /* set_bitrate() no-ops unless the value actually changes vs create()'s -
@@ -159,7 +181,7 @@ static int run_h264(uint32_t w, uint32_t h, double fps, int frames, int gop,
     uint8_t *uv = malloc((size_t)w * (h / 2));
     uint8_t *bs = malloc((size_t)w * h * 4 + 65536);
     frame_stat_t *fs = calloc((size_t)frames, sizeof(*fs));
-    if (!y || !uv || !bs || !fs) { fprintf(stderr, "oom\n"); return -1; }
+    if (!y || !uv || !bs || !fs) { fprintf(stderr, "oom\n"); goto cleanup; }
 
     long failed = 0;
     for (int k = 0; k < frames; k++) {
@@ -168,7 +190,7 @@ static int run_h264(uint32_t w, uint32_t h, double fps, int frames, int gop,
             if (fread(y, 1, ysz, input_file) != ysz || fread(uv, 1, uvsz, input_file) != uvsz) {
                 rewind(input_file);
                 if (fread(y, 1, ysz, input_file) != ysz || fread(uv, 1, uvsz, input_file) != uvsz) {
-                    fprintf(stderr, "input too short for one frame\n"); return -1;
+                    fprintf(stderr, "input too short for one frame\n"); goto cleanup;
                 }
             }
         } else {
@@ -181,26 +203,45 @@ static int run_h264(uint32_t w, uint32_t h, double fps, int frames, int gop,
              * into h264_encoder_set_qp() - see this file's top comment. */
             h264_encoder_set_qp(enc, stomp_qp);
         }
-        int n = h264_encoder_encode_raw(enc, y, (int)w, uv, (int)w, bs, (size_t)w * h * 4 + 65536);
-        if (n <= 0) { failed++; fs[k].qp = -1; fs[k].bytes = 0; continue; }
-        fs[k].qp = h264_encoder_get_qp(enc);
-        fs[k].bytes = n;
+        int n;
+        if (gpu) {
+            if (gpu_compute_upload_nv12(gpu, &image, memory, y, w, uv, w, w, h) != 0)
+                goto cleanup;
+            n = h264_encoder_encode_frame_ext(enc, gpu, image, memory, bs, (size_t)w * h * 4 + 65536);
+            /* Do not count a CPU fallback or overwrite an in-flight surface. */
+            int slot = h264_encoder_last_gpu_slot(enc);
+            if (n <= 0 || slot < 0 || gpu_compute_sync_slot(gpu, slot) != 0) {
+                fprintf(stderr, "GPU encode failed on frame %d\n", k);
+                goto cleanup;
+            }
+            image.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+        } else {
+            n = h264_encoder_encode_raw(enc, y, (int)w, uv, (int)w, bs, (size_t)w * h * 4 + 65536);
+        }
+        if (n <= 0) { failed++; continue; }
+        frame_stat_t *frame = &fs[k - failed];
+        frame->qp = h264_encoder_get_qp(enc);
+        frame->bytes = n;
         if (dump) fwrite(bs, 1, (size_t)n, dump);
-        if (verbose) printf("  [h264 %uM] frame %3d: qp=%d bytes=%d\n", bitrate / 1000000, k, fs[k].qp, n);
+        if (verbose) printf("  [h264 %uM] frame %3d: qp=%d bytes=%d\n", bitrate / 1000000, k, frame->qp, n);
     }
 
-    /* Drop failed frames (qp=-1 sentinel) from the summary rather than
-     * letting them silently drag the mean toward 0. */
-    frame_stat_t *ok = malloc((size_t)frames * sizeof(*ok));
-    int nok = 0;
-    for (int k = 0; k < frames; k++) if (fs[k].qp >= 0) ok[nok++] = fs[k];
-    if (nok == 0) { fprintf(stderr, "every frame failed\n"); return -1; }
-    summarize(out, ok, nok, fps);
+    if (failed == frames) { fprintf(stderr, "every frame failed\n"); goto cleanup; }
+    summarize(out, fs, frames - failed, fps);
     out->failed = failed;
+    result = 0;
 
-    free(ok); free(fs); free(y); free(uv); free(bs);
+cleanup:
+    free(fs); free(y); free(uv); free(bs);
     h264_encoder_destroy(enc);
-    return 0;
+cleanup_gpu:
+    if (gpu) {
+        if (result != 0) vkDeviceWaitIdle(gpu->device);
+        gpu_compute_destroy_image(gpu, image, memory);
+        gpu_compute_terminate(gpu);
+        free(gpu);
+    }
+    return result;
 }
 
 /* ---- HEVC --------------------------------------------------------------*/
@@ -268,6 +309,7 @@ static void usage(const char *argv0) {
     fprintf(stderr,
         "usage: %s <h264|hevc> [options]\n"
         "  --res=WxH         default 2560x1440\n"
+        "  --gpu              H.264 High compute path (raw default has zero residuals)\n"
         "  --fps=N            default 60\n"
         "  --frames=N         default 150\n"
         "  --gop=N            default 120\n"
@@ -288,6 +330,7 @@ int main(int argc, char **argv) {
     const char *codec = argv[1];
     if (strcmp(codec, "h264") != 0 && strcmp(codec, "hevc") != 0) { usage(argv[0]); return 2; }
 
+    bool use_gpu = false;
     uint32_t w = 2560, h = 1440;
     double fps = 60.0;
     int frames = 150, gop = 120, pattern = 2, stomp_qp = 0, verbose = 0;
@@ -308,10 +351,23 @@ int main(int argc, char **argv) {
         else if (!strncmp(a, "--input=", 8)) snprintf(input_path, sizeof(input_path), "%s", a + 8);
         else if (!strncmp(a, "--stomp=", 8)) stomp_qp = atoi(a + 8);
         else if (!strncmp(a, "--out=", 6)) snprintf(out_prefix, sizeof(out_prefix), "%s", a + 6);
+        else if (!strcmp(a, "--gpu")) use_gpu = true;
         else if (!strcmp(a, "--verbose")) verbose = 1;
         else { fprintf(stderr, "unknown option '%s'\n", a); usage(argv[0]); return 2; }
     }
 
+    if (use_gpu) {
+        /* Match the VA encoder's dimension limits. Creation takes integer
+         * fps, so never report a bitrate using a different time base. */
+        if (strcmp(codec, "h264") || !w || !h || w > 4096 || h > 4096 ||
+            ((w | h) & 1) || frames <= 0 || !(fps >= 1 && fps <= UINT32_MAX) || fps != floor(fps)) {
+            fprintf(stderr, "--gpu requires H.264, even NV12 dimensions up to 4096, positive integral fps and frame count\n");
+            return 2;
+        }
+        setenv("BC250_H264_BACKEND", "gpu", 1);
+        setenv("BC250_GPU_TIMEOUT_MS", "0", 1);
+        printf("# H.264 High GPU compute, nominal drain\n");
+    }
     /* See this file's top comment: must be set before the first non-CQP
      * rc_update_stats() call, which latches it into a static. */
     setenv("BC250_RC_NOMINAL_DRAIN", "1", 1);
@@ -352,7 +408,7 @@ int main(int argc, char **argv) {
         int rc;
         if (input_file) rewind(input_file);
         if (!strcmp(codec, "h264"))
-            rc = run_h264(w, h, fps, frames, gop, bitrates[i], pattern, input_file, stomp_qp, &results[i], verbose, dump);
+            rc = run_h264(w, h, fps, frames, gop, bitrates[i], pattern, input_file, stomp_qp, &results[i], verbose, dump, use_gpu);
         else
             rc = run_hevc(w, h, fps, frames, gop, bitrates[i], pattern, input_file, stomp_qp, &results[i], verbose, dump);
         if (dump) fclose(dump);
