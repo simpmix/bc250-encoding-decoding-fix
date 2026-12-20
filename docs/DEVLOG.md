@@ -4779,6 +4779,12 @@ reached ~61.4 fps at 1440p60 and ~27.2 fps at 4K30, both with clean decode.
 * **Shared Strict Env & Cmdline Helper** ([`bc250_env.h`](../approach1-compute-encoder/src/bc250_env.h)): Replaced five duplicated `atoi()`-based `get_cmdline_threads()` copies (`cpu_simd_me.c`, `encoder_x264.c`, `encoder_x265.c`, `encoder_h264.c`, `va_backend.c`) and unsafe `atoi()` env parses (`BC250_QP_MIN`, `BC250_FORCE_QP`, `BC250_CQP`, `BC250_HEVC_QP`, `BC250_HEVC_GOP`, `BC250_HEVC_SLICES`, `BC250_SLICES_PER_FRAME`, `BC250_MAX_CPU_THREADS`, `BC250_GPU_TIMEOUT_MS`, `BC250_HEVC_FRAMES`) with strict `strtol()` helpers and relaxed-atomic `/proc/self/cmdline` caching (`-193` net LOC across 12 files), notably preventing `BC250_GPU_TIMEOUT_MS=abc` from disabling live-streaming fence deadlines and `BC250_FORCE_QP=abc` from forcing QP `0`.
 * **Release v0.5.9 Synchronization**: Added invalid-env assertions to `EncodeBitstreamTest` and `HevcEncodeBitstreamTest`, bumped version manifests (`CMakeLists.txt`, `packaging/debian/changelog`, `packaging/fedora/bc250-vaapi.spec`, `packaging/arch/PKGBUILD`, `packaging/build.sh`, `audio-fix/dkms.conf`, banners/tools) to `0.5.9`, and authored [`docs/release_notes_v0.5.9.md`](./release_notes_v0.5.9.md).
 
+## 55. PR #75–#78 Integration & v0.5.9 Refresh
+
+* Integrated [PR #75](https://github.com/simpmix/bc250-encoding-decoding-fix/pull/75) (`bs.overflow` propagation, `publish_coded_frame()` stale-segment clearing, synchronous `vaEndPicture()` / deferred `vaMapBuffer()` failure reporting, and `VaApiDriverTest` zero-capacity reuse regression), adding follow-up `b->data` / `alloc_bytes >= sizeof(VACodedBufferSegment)` bounds guards and clearing `.buf = NULL` on failed segments.
+* Integrated [PR #76](https://github.com/simpmix/bc250-encoding-decoding-fix/pull/76) (`tools/test_vaapi_h264_noise.sh` forced QP 12 1440p VA-API noise hardware regression), [PR #77](https://github.com/simpmix/bc250-encoding-decoding-fix/pull/77) (`tools/rc_bench.c` opt-in `--gpu` High-profile H.264 compute sweep), and [PR #78](https://github.com/simpmix/bc250-encoding-decoding-fix/pull/78) (exponential high-bitrate starting QP floor curve in `rate_control.c` with `EncodeBitstreamTest` coverage), and refreshed `v0.5.9`.
+
+
 
 
 

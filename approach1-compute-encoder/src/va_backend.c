@@ -1024,7 +1024,8 @@ VAStatus bc250_MapBuffer(VADriverContextP ctx, VABufferID buf_id, void **pbuf) {
     /* A deferred encode can finish here, in SyncSurface, or during the
      * next EndPicture. Report failure against the buffer that owns it. */
     bc250_buffer *b = &data->buffers[buf_id];
-    if (b->type == VAEncCodedBufferType &&
+    if (b->type == VAEncCodedBufferType && b->data &&
+        b->alloc_bytes >= sizeof(VACodedBufferSegment) &&
         (((VACodedBufferSegment *)b->data)->status & VA_CODED_BUF_STATUS_BAD_BITSTREAM)) {
         *pbuf = NULL;
         DRIVER_UNLOCK(data);
@@ -1585,8 +1586,10 @@ static bool bc250_pipeline_enabled(void) {
 
 /* Never leave the previous picture visible when a coded buffer is reused. */
 static VAStatus publish_coded_frame(bc250_buffer *buffer, int written, uint32_t max_bits) {
+    if (!buffer || !buffer->data || buffer->alloc_bytes < sizeof(VACodedBufferSegment))
+        return VA_STATUS_ERROR_ENCODING_ERROR;
     VACodedBufferSegment *seg = buffer->data;
-    *seg = (VACodedBufferSegment){ .buf = seg + 1 };
+    *seg = (VACodedBufferSegment){ .buf = (written > 0) ? (seg + 1) : NULL };
     if (written <= 0) {
         seg->status = VA_CODED_BUF_STATUS_BAD_BITSTREAM;
         return VA_STATUS_ERROR_ENCODING_ERROR;

@@ -128,6 +128,7 @@ install -Dpm 0755 packaging/common/60-bc250-vaapi \
 - Fix CPU SIMD ME unpadded 1080p heap over-read, add AVX2 half-pel SAD, fix half-pel mv_cost, and replace strtok with strtok_r
 - Fix missing Intra16x16DCLevel block in raw H.264 IDR path, isolate HEVC rc_target_percentage, and round NTSC SeqParam framerates
 - Centralize strict strtol env parsing and atomic cmdline thread parsing in bc250_env.h; add TelemetryStatsTest (18 CTest suites) and strict zero-stderr FFmpeg CI oracle
+- Integrate PR #75-#78: VA-API failure propagation/stale-segment clearing, QP 12 1440p noise script, rc_bench --gpu, and exponential high-bitrate QP floor curve
 
 * Wed Dec 09 2026 BC-250 Project Contributors <support@bc250.org> - 1:0.5.8-1
 - Size VAEncCodedBufferType backing stores for worst-case high-entropy frames with multi-element and overflow guards

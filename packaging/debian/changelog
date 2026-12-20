@@ -6,6 +6,7 @@ bc250-vaapi (0.5.9-1) unstable; urgency=medium
   * CPU SIMD motion estimation edge-bounds fix (prevents 15 KB heap over-read on unpadded 1080p), AVX2/SSE2 half-pel SAD deduplication, mv_cost comparison fix, and strtok_r thread safety.
   * Dynamic Governor hardening (strict strtol/strtod, NaN guard, deadline_misses/peak_latency_ms), VA backend HEVC rc_target_percentage isolation, NTSC framerate rounding in SeqParam/MiscParam, and centralized bc250_env.h replacing duplicated atoi() helpers.
   * Added TelemetryStatsTest (18 CTest suites), expanded X264/X265/Governor/CPU SIMD ME/HEVC VUI/Encode regression tests, bc250_stats CI smoke check, and strict zero-stderr FFmpeg oracle.
+  * Integrated PR #75-#78: VA-API encode failure propagation and stale-segment clearing (with bounds guards), opt-in QP 12 1440p noise decode harness, rc_bench --gpu H.264 mode, and exponential high-bitrate starting QP floor curve.
   * Synchronize packaging and versioning to 0.5.9.
 
  -- BC-250 Project Contributors <support@bc250.org>  Sun, 20 Dec 2026 11:25:00 +0530
