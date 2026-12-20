@@ -1021,6 +1021,15 @@ VAStatus bc250_MapBuffer(VADriverContextP ctx, VABufferID buf_id, void **pbuf) {
                 bc250_finish_pending_frame(data, c);
         }
     }
+    /* A deferred encode can finish here, in SyncSurface, or during the
+     * next EndPicture. Report failure against the buffer that owns it. */
+    bc250_buffer *b = &data->buffers[buf_id];
+    if (b->type == VAEncCodedBufferType &&
+        (((VACodedBufferSegment *)b->data)->status & VA_CODED_BUF_STATUS_BAD_BITSTREAM)) {
+        *pbuf = NULL;
+        DRIVER_UNLOCK(data);
+        return VA_STATUS_ERROR_ENCODING_ERROR;
+    }
     data->buffers[buf_id].mapped = 1;
     *pbuf = data->buffers[buf_id].data;
     DRIVER_UNLOCK(data);
@@ -1574,6 +1583,20 @@ static bool bc250_pipeline_enabled(void) {
     return enabled == 1;
 }
 
+/* Never leave the previous picture visible when a coded buffer is reused. */
+static VAStatus publish_coded_frame(bc250_buffer *buffer, int written, uint32_t max_bits) {
+    VACodedBufferSegment *seg = buffer->data;
+    *seg = (VACodedBufferSegment){ .buf = seg + 1 };
+    if (written <= 0) {
+        seg->status = VA_CODED_BUF_STATUS_BAD_BITSTREAM;
+        return VA_STATUS_ERROR_ENCODING_ERROR;
+    }
+    seg->size = (unsigned int)written;
+    if (max_bits && (uint64_t)written * 8 > max_bits)
+        seg->status = VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW;
+    return VA_STATUS_SUCCESS;
+}
+
 /* Complete the one in-flight frame, if any: wait for its GPU work, read it
  * back, entropy-code it, and fill in ITS coded buffer's segment header (not
  * whatever buffer the context has moved on to). Safe to call when nothing is
@@ -1596,19 +1619,7 @@ static void bc250_finish_pending_frame(bc250_driver_data *data, bc250_context *c
 
     int written = h264_encoder_finish_frame(c->h264_enc, &data->gpu,
                                             dest, max_payload, &pending);
-    if (written > 0) {
-        VACodedBufferSegment *seg = (VACodedBufferSegment *)coded_buf->data;
-        seg->size = (unsigned int)written;
-        seg->bit_offset = 0;
-        seg->status = 0;
-        uint32_t max_bits = h264_encoder_get_max_frame_size(c->h264_enc);
-        if (max_bits > 0 && ((uint64_t)written * 8) > max_bits) {
-            seg->status |= VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW;
-        }
-        seg->reserved = 0;
-        seg->buf = dest;
-        seg->next = NULL;
-    }
+    publish_coded_frame(coded_buf, written, h264_encoder_get_max_frame_size(c->h264_enc));
 }
 
 VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
@@ -1714,6 +1725,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
     }
 
     int submitted_slot = -1;
+    VAStatus encode_status = VA_STATUS_SUCCESS;
     if ((c->h264_enc || c->hevc_enc) && VALID_ID(c->coded_buf_id, MAX_BUFFERS) && data->buffers[c->coded_buf_id].allocated) {
         bc250_buffer *coded_buf = &data->buffers[c->coded_buf_id];
         uint8_t *dest = ((uint8_t *)coded_buf->data) + sizeof(VACodedBufferSegment);
@@ -1732,6 +1744,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             gpu_compute_wait_for_image_ready(&data->gpu, surf->memory);
         }
 
+        bool deferred = false;
         int written = -1;
         gpu_compute_debug_dump_real_input(&data->gpu, &surf->image, surf->memory, surf->width, surf->height);
         /* The x264 rate-control fallback can become active while one compute
@@ -1754,6 +1767,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             bc250_finish_pending_frame(data, c);
 
             if (submitted) {
+                deferred = true;
                 c->has_pending_frame = true;
                 c->pending_frame = just_submitted;
                 c->pending_coded_buf_id = c->coded_buf_id;
@@ -1789,21 +1803,10 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             bc250_surface_unref(data, target_surf_id);
         }
 
-        if (written > 0 && VALID_ID(c->coded_buf_id, MAX_BUFFERS) && data->buffers[c->coded_buf_id].allocated) {
-            coded_buf = &data->buffers[c->coded_buf_id];
-            VACodedBufferSegment *seg = (VACodedBufferSegment *)coded_buf->data;
-            seg->size = (unsigned int)written;
-            seg->bit_offset = 0;
-            seg->status = 0;
-            uint32_t max_bits = 0;
-            if (c->h264_enc) max_bits = h264_encoder_get_max_frame_size(c->h264_enc);
-            else if (c->hevc_enc) max_bits = hevc_encoder_get_max_frame_size(c->hevc_enc);
-            if (max_bits > 0 && ((uint64_t)written * 8) > max_bits) {
-                seg->status |= VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW;
-            }
-            seg->reserved = 0;
-            seg->buf = dest;
-            seg->next = NULL;
+        if (!deferred && VALID_ID(c->coded_buf_id, MAX_BUFFERS) && data->buffers[c->coded_buf_id].allocated) {
+            uint32_t max_bits = c->h264_enc ? h264_encoder_get_max_frame_size(c->h264_enc)
+                                            : hevc_encoder_get_max_frame_size(c->hevc_enc);
+            encode_status = publish_coded_frame(&data->buffers[c->coded_buf_id], written, max_bits);
         }
     } else {
         if (surf->is_exported) {
@@ -1831,7 +1834,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
     }
 
     DRIVER_UNLOCK(data);
-    return VA_STATUS_SUCCESS;
+    return encode_status;
 }
 
 /* Upper bound for vaSyncSurface()'s follow-up wait after the frame-deadline
