@@ -74,6 +74,11 @@ jobs:
         # hiding on top of.
         ctest --test-dir approach1-compute-encoder/build --output-on-failure
 
+    - name: Smoke Check bc250_stats CLI
+      run: |
+        ./approach1-compute-encoder/build/bc250_stats --help | grep -q -- "--csv"
+        ./approach1-compute-encoder/build/bc250_stats --hud-all | grep -q "BC250: Idle"
+
     - name: Verify Bitstream with FFmpeg Reference Decoder (External Oracle)
       run: |
         echo "Validating generated H.264 stream with FFmpeg reference decoder..."

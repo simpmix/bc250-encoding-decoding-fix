@@ -35,9 +35,9 @@ This script verifies:
 * VA-API entrypoints and profiles with `vainfo`.
 * Performs a 100-frame hardware encode test.
 
-## 3. Unit Test Suite (17 Test Suites)
+## 3. Unit Test Suite (18 Test Suites)
 
-Run the internal CTest test suite covering bitstream writers, CABAC/CAVLC entropy, motion estimation kernels, dynamic governor, VA-API entrypoints, partial slice compaction, timeout recovery, rate-control fallback controls, and runtime CPU backends:
+Run the internal CTest test suite covering bitstream writers, CABAC/CAVLC entropy, motion estimation kernels, dynamic governor, telemetry v3, VA-API entrypoints, partial slice compaction, timeout recovery, rate-control fallback controls, and runtime CPU backends:
 
 ```bash
 cd approach1-compute-encoder
@@ -46,7 +46,7 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 ```
 
-All 17 test suites pass cleanly headless:
+All 18 test suites pass cleanly headless:
 1. `BitstreamTest`
 2. `CavlcUnitTest`
 3. `VaApiDriverTest`
@@ -62,8 +62,9 @@ All 17 test suites pass cleanly headless:
 13. `HevcTransformUnitTest`
 14. `HevcMcUnitTest` (8-bit & 10-bit HEVC SIMD motion compensation and saturating residual addition)
 15. `RateControlFallbackTest` (startup `rc.qp_bias` persistence, strict env validation for `BC250_H264_RC_QP_BIAS` & `BC250_H264_X264_FALLBACK_PERCENT`, and fallback opt-out guards)
-16. `X264BackendTest` (libx264 dynamic dlopen probing, profiles, rate control, and preset selection)
-17. `X265BackendTest` (libx265 dynamic dlopen probing, single-frame zero latency contract, 10-bit P010, and dynamic bitrate reconfiguration)
+16. `TelemetryStatsTest` (telemetry v3 ABI round-trip, rolling p95/p99/max latency & bitrate tracker, truncated-file SIGBUS guard, v2 backwards compatibility, and concurrent seqlock stress test)
+17. `X264BackendTest` (libx264 dynamic dlopen probing, profiles, rate control, preset selection, intra-refresh, and VUI colorimetry reopen)
+18. `X265BackendTest` (libx265 dynamic dlopen probing, thread-pool enforcement, strict CBR, ICQ/CRF, intra-refresh, VUI colorimetry, AVX2/SSE2 chroma de-interleaving bit-exactness, 10-bit P010, and dynamic bitrate reconfiguration)
 
 ## 4. Official ITU JCT-VC HEVC Conformance Harness
 

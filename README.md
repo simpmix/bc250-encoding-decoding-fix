@@ -151,6 +151,7 @@ To display real-time BC-250 encode latency, governor tiers, framerate, and bitra
 | `BC250_H264_X264_FALLBACK` | `1` | In compute/hybrid H.264 mode, permanently fall back to x264 when the compute backend cannot reach or tightly track the bitrate target. Set `0` or use `BC250_H264_BACKEND=gpu` to disable. |
 | `BC250_H264_RC_QP_BIAS` | `12` | Conservative H.264 compute startup QP bias used to avoid first-GOP bitrate overshoot (`-12..24`). Set lower/higher only after content-specific measurement. |
 | `BC250_H264_X264_FALLBACK_PERCENT` | `103` | Sustained real-bitrate overshoot percentage that triggers the compute-to-x264 fallback after startup settling. Range 101–200. |
+| `BC250_INTRA_REFRESH` | `0` | Set `1` to enable periodic rolling intra-refresh waves instead of full IDR keyframe spikes on `x264` and `x265` (also `BC250_X264_INTRA_REFRESH` / `BC250_X265_INTRA_REFRESH`). |
 | `BC250_FAST_MODE` | `1` | Restricts GPU compute overhead to <3–5%, preventing GPU starvation in heavy 3D games. |
 | `BC250_SLICES_PER_FRAME` | `4` | Number of slices per H.264 frame. Use `2` for multi-stream VR to prevent CPU thread congestion. |
 | `BC250_HEVC_SLICES` | `4` | Number of concurrent slices for HEVC encode when wavefront mode is disabled (1..16). |
@@ -208,6 +209,9 @@ To display real-time BC-250 encode latency, governor tiers, framerate, and bitra
 
    # Structured JSON for MangoHud, SteamVR, or monitoring scripts:
    ./tools/bc250_stats --json
+
+   # Streaming CSV capture (with header) for benchmarks & PR logs:
+   ./tools/bc250_stats --csv --watch -i 0.5 > capture.csv
    ```
 
 ## Building from Source
