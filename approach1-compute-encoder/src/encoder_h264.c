@@ -3640,6 +3640,7 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
             }
         }
 
+        slices[s].overflow |= bs.overflow;
         slices[s].rbsp_len = rbsp_len;
     }
 
@@ -4117,6 +4118,7 @@ int h264_encoder_encode_raw(h264_encoder_t *encoder,
         cavlc_write_slice_trailing_bits(&bs);
         bs_flush(&bs);
 
+        slices[s].overflow = bs.overflow;
         slices[s].rbsp_len = bs_bytes_written(&bs);
     }
 

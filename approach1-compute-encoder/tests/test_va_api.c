@@ -1182,6 +1182,28 @@ int main(void) {
         assert(small_seg->size > 512 && small_seg->buf != NULL);
         ctx.vtable->vaUnmapBuffer(&ctx, small_coded);
 
+        /* Force the final copy to fail on a reused buffer, then restore
+         * capacity. A deferred failure belongs to MapBuffer, even when
+         * SyncSurface already finished the pending encode. */
+        for (unsigned capacity = 0; capacity <= 1; capacity++) {
+            assert(ctx.vtable->vaBufferSetNumElements(&ctx, small_coded, capacity) == VA_STATUS_SUCCESS);
+            assert(ctx.vtable->vaBeginPicture(&ctx, small_ctx, crop_surfs[1]) == VA_STATUS_SUCCESS);
+            assert(ctx.vtable->vaRenderPicture(&ctx, small_ctx, &small_pic_buf, 1) == VA_STATUS_SUCCESS);
+            status = ctx.vtable->vaEndPicture(&ctx, small_ctx);
+            assert(status == (!capacity && !drv_data->contexts[small_ctx].has_pending_frame
+                              ? VA_STATUS_ERROR_ENCODING_ERROR : VA_STATUS_SUCCESS));
+            assert(ctx.vtable->vaSyncSurface(&ctx, crop_surfs[1]) == VA_STATUS_SUCCESS);
+            status = ctx.vtable->vaMapBuffer(&ctx, small_coded, &mapped_small);
+            if (!capacity) {
+                assert(status == VA_STATUS_ERROR_ENCODING_ERROR && !mapped_small);
+                const VACodedBufferSegment *failed = drv_data->buffers[small_coded].data;
+                assert(!failed->size && failed->status == VA_CODED_BUF_STATUS_BAD_BITSTREAM);
+            } else {
+                assert(status == VA_STATUS_SUCCESS && mapped_small);
+                assert(((VACodedBufferSegment *)mapped_small)->size > 0);
+                ctx.vtable->vaUnmapBuffer(&ctx, small_coded);
+            }
+        }
         ctx.vtable->vaDestroyBuffer(&ctx, small_pic_buf);
         ctx.vtable->vaDestroyBuffer(&ctx, small_coded);
 
