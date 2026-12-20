@@ -323,6 +323,7 @@ typedef struct {
     const x265_api *(*api_get)(int bitDepth);
     int (*param_default_preset)(x265_param *param, const char *preset, const char *tune);
     int (*param_apply_profile)(x265_param *param, const char *profile);
+    int (*param_parse)(x265_param *param, const char *name, const char *value);
     x265_encoder *(*encoder_open)(x265_param *param);
     int (*encoder_reconfig)(x265_encoder *encoder, x265_param *param);
     void (*picture_init)(x265_param *param, x265_picture *pic);
@@ -411,6 +412,7 @@ static void load_x265_ops(void)
         if (api) {
             x265_ops.param_default_preset = api->param_default_preset;
             x265_ops.param_apply_profile = api->param_apply_profile;
+            x265_ops.param_parse = api->param_parse;
             x265_ops.encoder_open = api->encoder_open;
             x265_ops.encoder_reconfig = api->encoder_reconfig;
             x265_ops.picture_init = api->picture_init;
@@ -424,6 +426,8 @@ static void load_x265_ops(void)
         x265_ops.param_default_preset = (int (*)(x265_param *, const char *, const char *))dlsym(h, "x265_param_default_preset");
     if (!x265_ops.param_apply_profile)
         x265_ops.param_apply_profile = (int (*)(x265_param *, const char *))dlsym(h, "x265_param_apply_profile");
+    if (!x265_ops.param_parse)
+        x265_ops.param_parse = (int (*)(x265_param *, const char *, const char *))dlsym(h, "x265_param_parse");
     if (!x265_ops.encoder_reconfig)
         x265_ops.encoder_reconfig = (int (*)(x265_encoder *, x265_param *))dlsym(h, "x265_encoder_reconfig");
     if (!x265_ops.picture_init)
@@ -687,8 +691,12 @@ static int open_encoder(hevc_x265_t *x, const hevc_x265_config_t *cfg)
     x->param.bRepeatHeaders = 1;
     x->param.bAnnexB = 1;
     if (x->threads > 0) {
+        int (*fn_param_parse)(x265_param *, const char *, const char *) =
+            (x->api && x->api->param_parse) ? x->api->param_parse : x265_ops.param_parse;
         snprintf(x->pools_buf, sizeof(x->pools_buf), "%d", x->threads);
-        x->param.numaPools = x->pools_buf;
+        if (fn_param_parse) {
+            fn_param_parse(&x->param, "pools", x->pools_buf);
+        }
     }
 
     if (cfg->live) {
