@@ -54,16 +54,27 @@ static int get_configured_qp_min(void) {
     return (int)bc250_env_long("BC250_QP_MIN", 1, 51, 12);
 }
 
-static int rc_estimate_base_qp(uint32_t bitrate, double fps, uint32_t width, uint32_t height, int qp_bias) {
-    double pixels_per_sec = (double)width * (double)height * (fps > 0 ? fps : 60.0);
+static int rc_estimate_base_qp(const rate_control_t *rc, uint32_t width, uint32_t height) {
+    double pixels_per_sec = (double)width * height * rc->framerate;
     if (pixels_per_sec <= 0.0) return (int)RC_QP_REF;
 
-    double bpp = (double)bitrate / pixels_per_sec;
+    double bpp = (double)rc->target_bitrate / pixels_per_sec;
     if (bpp <= 0.0) return 51;
 
     double qp = RC_QP_REF - RC_QP_PER_DOUBLING * (log(bpp / RC_BPP_REF) / log(2.0));
-    int qp_i = (int)lround(qp) + qp_bias;
-    int qp_min = get_configured_qp_min();
+    int qp_min = rc->qp_min;
+    int qp_i = (int)lround(qp) + rc->qp_bias;
+    /* Approach the floor exponentially with matching value and slope
+     * at the join. Eight steps keep the unbiased 1440p30 estimates for
+     * 31 and 62 Mbps distinct after rounding (14 and 13). Apply bias
+     * first to preserve the calibrated curve above the join. Feedback
+     * can still use the entire range down to qp_min. */
+    const double range = 8.0;
+    const double knee = qp_min + range;
+    if (rc->mode != RC_CQP && qp + rc->qp_bias < knee) {
+        double distance = (qp + rc->qp_bias - knee) / range;
+        qp_i = qp_min + (int)lround(range * exp(distance));
+    }
     if (qp_i < qp_min) qp_i = qp_min;
     if (qp_i > 51) qp_i = 51;
     return qp_i;
@@ -95,7 +106,7 @@ void rc_init(rate_control_t *rc, rc_mode_t mode, uint32_t bitrate, double fps,
 
     rc->buffer_fullness = rc->buffer_size / 2;
 
-    int base_qp = rc_estimate_base_qp(rc->target_bitrate, rc->framerate, width, height, rc->qp_bias);
+    int base_qp = rc_estimate_base_qp(rc, width, height);
     if (mode == RC_CQP && rc->current_qp >= 12 && rc->current_qp <= 51) {
         base_qp = rc->current_qp;
     }
@@ -203,7 +214,7 @@ void rc_update_bitrate(rate_control_t *rc, uint32_t bitrate, uint32_t width, uin
         }
     }
 
-    int new_base = rc_estimate_base_qp(rc->target_bitrate, rc->framerate, rc->width, rc->height, rc->qp_bias);
+    int new_base = rc_estimate_base_qp(rc, rc->width, rc->height);
     int qp_diff = new_base - rc->base_qp;
     rc->base_qp = new_base;
     rc->current_qp += qp_diff;
