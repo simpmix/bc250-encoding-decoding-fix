@@ -269,6 +269,9 @@ struct h264_encoder {
     size_t x264_cap;
 #endif
     int icq_quality;               /* > 0: VA ICQ at this quality factor */
+    bool intra_refresh;            /* periodic rolling intra wave (x264/fallback) */
+    bc250_latency_tracker_t telem_tracker;
+    double telem_ema_ms;
 };
 
 static void manage_dpb(h264_encoder_t *encoder, int new_frame_num, int new_poc)
@@ -1922,6 +1925,12 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
         }
     }
 #endif
+    encoder->icq_quality = 0;
+    {
+        const char *ir = getenv("BC250_X264_INTRA_REFRESH");
+        if (!ir || !*ir) ir = getenv("BC250_INTRA_REFRESH");
+        encoder->intra_refresh = (ir && (strcmp(ir, "1") == 0 || strcmp(ir, "true") == 0));
+    }
     encoder->quality_level = 4;
     encoder->max_frame_bits = 0;
 
@@ -2628,6 +2637,7 @@ static int encode_frame_x264(h264_encoder_t *encoder, bc250_gpu_context_t *gpu_c
                                   (int)w, (int)h) != 0)
         return -1;
 
+    const uint64_t enc_t0_ns = bc250_monotonic_ns();
     h264_x264_config_t cfg = {
         .width = w, .height = h,
         .fps = encoder->fps,
@@ -2640,6 +2650,12 @@ static int encode_frame_x264(h264_encoder_t *encoder, bc250_gpu_context_t *gpu_c
         .profile_idc = encoder->sps.profile_idc,
         .cbr_intent = encoder->cbr_intent,
         .live = is_live_caller(),
+        .intra_refresh = encoder->intra_refresh,
+        .vui_present = encoder->sps.video_signal_type_present,
+        .vui_full_range = encoder->sps.video_full_range,
+        .color_primaries = encoder->sps.colour_description_present ? encoder->sps.colour_primaries : 0,
+        .transfer_characteristics = encoder->sps.colour_description_present ? encoder->sps.transfer_characteristics : 0,
+        .matrix_coefficients = encoder->sps.colour_description_present ? encoder->sps.matrix_coefficients : 0,
     };
     encoder->last_gpu_submitted = false;
     encoder->last_gpu_slot = -1;
@@ -2652,7 +2668,47 @@ static int encode_frame_x264(h264_encoder_t *encoder, bc250_gpu_context_t *gpu_c
                              encoder->x264_y, (int)w, encoder->x264_uv, (int)w,
                              idr, cfg.rc_mode == RC_CQP ? encoder->rc.current_qp : 0,
                              output_buf, output_size);
-    if (n > 0) encoder->frame_count++;
+    if (n > 0) {
+        encoder->frame_count++;
+        const uint64_t enc_t1_ns = bc250_monotonic_ns();
+        double wall_ms = (enc_t0_ns > 0 && enc_t1_ns >= enc_t0_ns)
+                       ? (double)(enc_t1_ns - enc_t0_ns) / 1e6 : 0.0;
+        encoder->telem_ema_ms = (encoder->telem_ema_ms <= 0.0)
+                              ? wall_ms : (0.75 * encoder->telem_ema_ms + 0.25 * wall_ms);
+        bc250_latency_tracker_record(&encoder->telem_tracker, wall_ms, (size_t)n, enc_t1_ns);
+        double p95_ms = 0.0, p99_ms = 0.0, max_ms = 0.0, meas_fps = 0.0;
+        uint32_t meas_bps = 0;
+        bc250_latency_tracker_snapshot(&encoder->telem_tracker, &p95_ms, &p99_ms, &max_ms, &meas_fps, &meas_bps);
+
+        bc250_telemetry_data_t telem = {0};
+        telem.last_cpu_latency_ms = wall_ms;
+        telem.total_frame_latency_ms = wall_ms;
+        telem.ema_gpu_latency_ms = encoder->telem_ema_ms;
+        telem.frame_deadline_ms = encoder->fps > 0 ? (1000.0 / (double)encoder->fps) : 16.666667;
+        telem.current_tier = (uint32_t)GOV_TIER_2_CPU_OFFLOAD;
+        snprintf(telem.tier_name, sizeof(telem.tier_name), "%s",
+                 encoder->x264 ? "x264 CPU" : "x264 Fallback");
+        telem.total_frames = encoder->frame_count;
+        telem.offload_frames = encoder->frame_count;
+        telem.target_fps = (double)encoder->fps;
+        telem.measured_fps = meas_fps > 0.0 ? meas_fps : (double)encoder->fps;
+        telem.target_bitrate = encoder->rc.target_bitrate;
+        telem.current_qp = (uint32_t)(encoder->icq_quality > 0 ? encoder->icq_quality : encoder->rc.current_qp);
+        telem.buffer_fullness = encoder->rc.buffer_fullness;
+        telem.jitter_smoothing_active = (uint32_t)encoder->rc.jitter_smoothing_enabled;
+        telem.width = w;
+        telem.height = h;
+        snprintf(telem.codec_name, sizeof(telem.codec_name), "H.264");
+        snprintf(telem.backend_name, sizeof(telem.backend_name), "%s",
+                 encoder->x264 ? "x264" : "x264-fallback");
+        telem.measured_bitrate_bps = meas_bps;
+        telem.last_encode_bytes = (uint32_t)n;
+        telem.p95_latency_ms = p95_ms;
+        telem.p99_latency_ms = p99_ms;
+        telem.max_latency_ms = max_ms;
+        telem.intra_refresh_active = encoder->intra_refresh ? 1u : 0u;
+        bc250_telemetry_update(&telem);
+    }
     return n;
 }
 #endif
@@ -2708,7 +2764,7 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
     const char *perf_env = getenv("BC250_PERF_STATS");
     bool perf_stats = perf_env && (strcmp(perf_env, "1") == 0 || strcmp(perf_env, "true") == 0);
     struct timespec frame_t0;
-    if (perf_stats) clock_gettime(CLOCK_MONOTONIC, &frame_t0);
+    clock_gettime(CLOCK_MONOTONIC, &frame_t0);
 
     /* PERF toggle (BC250_SHADOW_COPY=0 disables), read once per process.
      * See the shadow_copy() call site below and shadow_copy()'s doc comment. */
@@ -3823,13 +3879,24 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
     encoder->poc += 2;
     encoder->frame_count++;
 
+    struct timespec frame_t1;
+    clock_gettime(CLOCK_MONOTONIC, &frame_t1);
+    double wall_ms = (double)(frame_t1.tv_sec - frame_t0.tv_sec) * 1000.0 +
+                     (double)(frame_t1.tv_nsec - frame_t0.tv_nsec) / 1e6;
+    uint64_t wall_t1_ns = (uint64_t)frame_t1.tv_sec * 1000000000ull + (uint64_t)frame_t1.tv_nsec;
+    bc250_latency_tracker_record(&encoder->telem_tracker, wall_ms, total_written, wall_t1_ns);
+    double p95_ms = 0.0, p99_ms = 0.0, max_ms = 0.0, tracker_fps = 0.0;
+    uint32_t meas_bps = 0;
+    bc250_latency_tracker_snapshot(&encoder->telem_tracker, &p95_ms, &p99_ms, &max_ms, &tracker_fps, &meas_bps);
+
     bc250_telemetry_data_t telem = {0};
     telem.last_gpu_latency_ms = encoder->governor.last_latency_ms;
     telem.ema_gpu_latency_ms = encoder->governor.ema_latency_ms;
+    telem.total_frame_latency_ms = wall_ms;
     telem.frame_deadline_ms = encoder->governor.frame_deadline_ms;
     telem.current_tier = (uint32_t)encoder->governor.current_tier;
     const char *tname = dynamic_governor_tier_name(encoder->governor.current_tier);
-    if (tname) strncpy(telem.tier_name, tname, sizeof(telem.tier_name) - 1);
+    if (tname) snprintf(telem.tier_name, sizeof(telem.tier_name), "%s", tname);
     telem.total_frames = encoder->governor.total_frames;
     telem.tier0_frames = encoder->governor.total_tier0_frames;
     telem.tier1_frames = encoder->governor.total_tier1_frames;
@@ -3837,11 +3904,21 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
     telem.failover_frames = encoder->governor.total_failover_frames;
     telem.dropped_frames_prevented = encoder->governor.dropped_frames_prevented;
     telem.target_fps = (double)encoder->fps;
-    telem.measured_fps = encoder->rc.measured_fps > 0 ? encoder->rc.measured_fps : (double)encoder->fps;
+    telem.measured_fps = encoder->rc.measured_fps > 0 ? encoder->rc.measured_fps
+                       : (tracker_fps > 0.0 ? tracker_fps : (double)encoder->fps);
     telem.target_bitrate = encoder->rc.target_bitrate;
     telem.current_qp = (uint32_t)qp;
     telem.buffer_fullness = encoder->rc.buffer_fullness;
     telem.jitter_smoothing_active = (uint32_t)encoder->rc.jitter_smoothing_enabled;
+    telem.width = encoder->width;
+    telem.height = encoder->height;
+    snprintf(telem.codec_name, sizeof(telem.codec_name), "H.264");
+    snprintf(telem.backend_name, sizeof(telem.backend_name), "compute");
+    telem.measured_bitrate_bps = meas_bps;
+    telem.last_encode_bytes = (uint32_t)(total_written <= UINT32_MAX ? total_written : UINT32_MAX);
+    telem.p95_latency_ms = p95_ms;
+    telem.p99_latency_ms = p99_ms;
+    telem.max_latency_ms = max_ms;
     if (gpu_ctx) {
         telem.is_async_compute = gpu_ctx->is_async_compute ? 1 : 0;
         telem.compute_queue_family = gpu_ctx->compute_queue_family;
@@ -3850,10 +3927,6 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
     bc250_telemetry_update(&telem);
 
     if (perf_stats) {
-        struct timespec frame_t1;
-        clock_gettime(CLOCK_MONOTONIC, &frame_t1);
-        double wall_ms = (double)(frame_t1.tv_sec - frame_t0.tv_sec) * 1000.0 +
-                         (double)(frame_t1.tv_nsec - frame_t0.tv_nsec) / 1e6;
         fprintf(stderr, "[BC250_PERF_FRAME] frame=%u type=%s wall_ms=%.3f bytes=%zu qp=%d "
                         "meas_fps=%.1f target_bpf=%u\n",
                 encoder->frame_count - 1, is_idr ? "I" : "P", wall_ms, total_written,

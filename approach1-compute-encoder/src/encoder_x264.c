@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,6 +119,32 @@ const char *h264_x264_preset_for(const h264_x264_config_t *cfg)
 #include <dlfcn.h>
 #include <pthread.h>
 #include <x264.h>
+
+static bool x264_parse_env_long(const char *name, long min_val, long max_val, long *out)
+{
+    const char *env = getenv(name);
+    if (!env || !*env) return false;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || v < min_val || v > max_val)
+        return false;
+    *out = v;
+    return true;
+}
+
+static bool x264_parse_env_float(const char *name, float min_val, float max_val, float *out)
+{
+    const char *env = getenv(name);
+    if (!env || !*env) return false;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(env, &end);
+    if (errno != 0 || end == env || *end != '\0' || !isfinite(v) || v < (double)min_val || v > (double)max_val)
+        return false;
+    *out = (float)v;
+    return true;
+}
 
 static bool is_steam_caller(void)
 {
@@ -310,18 +337,11 @@ static int get_cmdline_threads(void)
 
 static int threads_for(const h264_x264_config_t *cfg)
 {
-    const char *env = getenv("BC250_X264_THREADS");
-    if (!env || !*env) env = getenv("BC250_THREADS");
-    if (!env || !*env) env = getenv("X264_THREADS");
-    if (env && *env) {
-        int t = atoi(env);
-        if (t >= 0 && t <= 64) return t;
-    }
-    const char *env_max = getenv("BC250_MAX_CPU_THREADS");
-    if (env_max && *env_max) {
-        int t = atoi(env_max);
-        if (t >= 0 && t <= 64) return t;
-    }
+    long t = 0;
+    if (x264_parse_env_long("BC250_X264_THREADS", 0, 64, &t)) return (int)t;
+    if (x264_parse_env_long("BC250_THREADS", 0, 64, &t)) return (int)t;
+    if (x264_parse_env_long("X264_THREADS", 0, 64, &t)) return (int)t;
+    if (x264_parse_env_long("BC250_MAX_CPU_THREADS", 0, 64, &t)) return (int)t;
     int cmd_t = get_cmdline_threads();
     if (cmd_t > 0 && cmd_t <= 64) return cmd_t;
     (void)cfg;
@@ -350,11 +370,7 @@ static void set_rate(x264_param_t *p, const h264_x264_config_t *cfg)
     if (cfg->crf > 0) {
         p->rc.i_rc_method = X264_RC_CRF;
         float crf_val = (float)(cfg->crf > 51 ? 51 : cfg->crf);
-        const char *env_crf = getenv("BC250_X264_CRF");
-        if (env_crf && *env_crf) {
-            float env_val = (float)atof(env_crf);
-            if (env_val >= 0.0f && env_val <= 51.0f) crf_val = env_val;
-        }
+        x264_parse_env_float("BC250_X264_CRF", 0.0f, 51.0f, &crf_val);
         p->rc.f_rf_constant = crf_val;
         return;
     }
@@ -393,6 +409,12 @@ static bool same_structure(const h264_x264_config_t *a, const h264_x264_config_t
     return a->width == b->width && a->height == b->height && a->fps == b->fps
         && a->gop == b->gop && a->profile_idc == b->profile_idc
         && a->quality_level == b->quality_level && a->live == b->live
+        && a->intra_refresh == b->intra_refresh
+        && a->vui_present == b->vui_present
+        && a->vui_full_range == b->vui_full_range
+        && a->color_primaries == b->color_primaries
+        && a->transfer_characteristics == b->transfer_characteristics
+        && a->matrix_coefficients == b->matrix_coefficients
         && (a->rc_mode == RC_CQP) == (b->rc_mode == RC_CQP)
         && (a->crf > 0) == (b->crf > 0);
 }
@@ -430,10 +452,23 @@ static int open_encoder(h264_x264_t *x, const h264_x264_config_t *cfg)
     p->i_fps_den = 1;
     p->b_vfr_input = 0;
     p->i_keyint_max = cfg->gop ? (int)cfg->gop : (int)p->i_fps_num;
+    p->b_intra_refresh = cfg->intra_refresh ? 1 : 0;
     p->i_scenecut_threshold = 0;
     p->b_repeat_headers = 1;
     p->b_annexb = 1;
     p->b_aud = 1;
+    if (cfg->vui_present) {
+        p->vui.b_fullrange = cfg->vui_full_range ? 1 : 0;
+        if (cfg->color_primaries > 0 && cfg->color_primaries != 2) {
+            p->vui.i_colorprim = cfg->color_primaries;
+        }
+        if (cfg->transfer_characteristics > 0 && cfg->transfer_characteristics != 2) {
+            p->vui.i_transfer = cfg->transfer_characteristics;
+        }
+        if (cfg->matrix_coefficients > 0 && cfg->matrix_coefficients != 2) {
+            p->vui.i_colmatrix = cfg->matrix_coefficients;
+        }
+    }
     set_rate(p, cfg);
     if (x264_ops.param_apply_profile(p, profile_name(cfg->profile_idc)) < 0)
         return -1;
@@ -445,9 +480,12 @@ static int open_encoder(h264_x264_t *x, const h264_x264_config_t *cfg)
         return -1;
     }
     x->applied = *cfg;
-    fprintf(stderr, "[bc250-x264] %ux%u @ %u fps, %s, %s profile, threads %d, rc %d%s\n",
+    fprintf(stderr, "[bc250-x264] %ux%u @ %u fps, %s, %s profile, threads %d, rc %d%s%s%s\n",
             cfg->width, cfg->height, p->i_fps_num, x->preset, profile_name(cfg->profile_idc),
-            x->threads, cfg->rc_mode, cfg->crf > 0 ? " (ICQ)" : "");
+            x->threads, cfg->rc_mode,
+            cfg->crf > 0 ? " (ICQ)" : "",
+            cfg->intra_refresh ? " (intra-refresh)" : "",
+            cfg->vui_present ? (cfg->vui_full_range ? " (VUI full)" : " (VUI limited)") : "");
     return 0;
 }
 

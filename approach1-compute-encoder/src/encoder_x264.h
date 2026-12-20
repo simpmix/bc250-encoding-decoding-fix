@@ -39,7 +39,7 @@ typedef struct h264_x264 h264_x264_t;
 typedef struct {
     uint32_t width, height;   /* the picture itself, after cropping */
     uint32_t fps;
-    uint32_t gop;             /* IDR interval in frames */
+    uint32_t gop;             /* IDR interval (or intra-refresh wave) in frames */
     int rc_mode;              /* rc_mode_t */
     uint32_t bitrate;         /* bits per second, bitrate modes */
     int qp;                   /* RC_CQP */
@@ -48,6 +48,12 @@ typedef struct {
     int profile_idc;          /* 66, 77 or 100 */
     bool cbr_intent;          /* the caller wants a real CBR stream, filler included */
     bool live;                /* a streaming server: fewer threads, one-frame VBV */
+    bool intra_refresh;       /* periodic rolling intra wave instead of IDR spikes */
+    bool vui_present;         /* emit colourimetry/range tags into SPS VUI */
+    bool vui_full_range;      /* true = full 0..255, false = limited 16..235 */
+    uint8_t color_primaries;          /* ISO/IEC 23091-2 (e.g. 1=BT.709, 9=BT.2020) */
+    uint8_t transfer_characteristics; /* e.g. 1=BT.709, 13=sRGB, 16=PQ */
+    uint8_t matrix_coefficients;      /* e.g. 1=BT.709, 6=BT.601, 9=BT.2020 */
 } h264_x264_config_t;
 
 h264_x264_t *h264_x264_create(void);
