@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <time.h>
 #include <errno.h>
+#include <math.h>
 
 #if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
@@ -37,20 +38,116 @@ static int g_shm_fd = -1;
 static bc250_telemetry_data_t *g_shm_ptr = NULL;
 static bool g_initialized = false;
 
+static int cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    if (da < db) return -1;
+    if (da > db) return 1;
+    return 0;
+}
+
+uint64_t bc250_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    }
+    return 0;
+}
+
+void bc250_latency_tracker_record(bc250_latency_tracker_t *tr,
+                                  double latency_ms,
+                                  size_t frame_bytes,
+                                  uint64_t now_ns) {
+    if (!tr) return;
+    if (!isfinite(latency_ms) || latency_ms < 0.0) latency_ms = 0.0;
+
+    tr->samples_ms[tr->head] = latency_ms;
+    tr->head = (tr->head + 1u) % BC250_TELEMETRY_LATENCY_WINDOW;
+    if (tr->count < BC250_TELEMETRY_LATENCY_WINDOW) tr->count++;
+    if (latency_ms > tr->max_ms) tr->max_ms = latency_ms;
+
+    if (now_ns == 0) now_ns = bc250_monotonic_ns();
+    if (now_ns == 0) return;
+
+    if (tr->win_start_ns == 0 || now_ns < tr->win_start_ns) {
+        tr->win_start_ns = now_ns;
+        tr->win_bytes = (uint64_t)frame_bytes;
+        tr->win_frames = 1;
+        return;
+    }
+
+    tr->win_bytes += (uint64_t)frame_bytes;
+    tr->win_frames++;
+    uint64_t elapsed_ns = now_ns - tr->win_start_ns;
+    /* Publish rolling bitrate/FPS once at least 0.5s (or 15+ frames after 0.25s) elapses. */
+    if (elapsed_ns >= 500000000ull || (tr->win_frames >= 15 && elapsed_ns >= 250000000ull)) {
+        double secs = (double)elapsed_ns / 1e9;
+        if (secs > 0.0) {
+            tr->measured_fps = (double)tr->win_frames / secs;
+            double bps = ((double)tr->win_bytes * 8.0) / secs;
+            if (bps > (double)UINT32_MAX) bps = (double)UINT32_MAX;
+            tr->measured_bitrate_bps = (uint32_t)(bps + 0.5);
+        }
+        tr->win_start_ns = now_ns;
+        tr->win_bytes = 0;
+        tr->win_frames = 0;
+    }
+}
+
+void bc250_latency_tracker_snapshot(const bc250_latency_tracker_t *tr,
+                                    double *out_p95_ms,
+                                    double *out_p99_ms,
+                                    double *out_max_ms,
+                                    double *out_fps,
+                                    uint32_t *out_bitrate_bps) {
+    if (!tr) {
+        if (out_p95_ms) *out_p95_ms = 0.0;
+        if (out_p99_ms) *out_p99_ms = 0.0;
+        if (out_max_ms) *out_max_ms = 0.0;
+        if (out_fps) *out_fps = 0.0;
+        if (out_bitrate_bps) *out_bitrate_bps = 0;
+        return;
+    }
+
+    if (out_max_ms) *out_max_ms = tr->max_ms;
+    if (out_fps) *out_fps = tr->measured_fps;
+    if (out_bitrate_bps) *out_bitrate_bps = tr->measured_bitrate_bps;
+
+    if (!out_p95_ms && !out_p99_ms) return;
+    if (tr->count == 0) {
+        if (out_p95_ms) *out_p95_ms = 0.0;
+        if (out_p99_ms) *out_p99_ms = 0.0;
+        return;
+    }
+
+    double sorted[BC250_TELEMETRY_LATENCY_WINDOW];
+    memcpy(sorted, tr->samples_ms, (size_t)tr->count * sizeof(double));
+    qsort(sorted, tr->count, sizeof(double), cmp_double);
+
+    size_t idx95 = (size_t)ceil((double)tr->count * 0.95);
+    size_t idx99 = (size_t)ceil((double)tr->count * 0.99);
+    if (idx95 > 0) idx95--;
+    if (idx99 > 0) idx99--;
+    if (idx95 >= tr->count) idx95 = tr->count - 1u;
+    if (idx99 >= tr->count) idx99 = tr->count - 1u;
+
+    if (out_p95_ms) *out_p95_ms = sorted[idx95];
+    if (out_p99_ms) *out_p99_ms = sorted[idx99];
+}
+
 static void resolve_shm_path(void) {
     if (g_shm_path[0] != '\0') return;
 
     const char *env_path = getenv("BC250_STATS_PATH");
     if (env_path && *env_path) {
-        strncpy(g_shm_path, env_path, sizeof(g_shm_path) - 1);
+        snprintf(g_shm_path, sizeof(g_shm_path), "%s", env_path);
         return;
     }
 
 #if HAVE_POSIX_SHM
-    /* Check if /dev/shm exists and is a directory */
     struct stat st;
     if (stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode)) {
-        strncpy(g_shm_path, BC250_SHM_PATH_DEFAULT, sizeof(g_shm_path) - 1);
+        snprintf(g_shm_path, sizeof(g_shm_path), "%s", BC250_SHM_PATH_DEFAULT);
         return;
     }
 
@@ -60,14 +157,14 @@ static void resolve_shm_path(void) {
         return;
     }
 
-    strncpy(g_shm_path, "/tmp/bc250_stats", sizeof(g_shm_path) - 1);
+    snprintf(g_shm_path, sizeof(g_shm_path), "%s", "/tmp/bc250_stats");
 #else
     const char *tmp = getenv("TEMP");
     if (!tmp) tmp = getenv("TMP");
     if (tmp && *tmp) {
         snprintf(g_shm_path, sizeof(g_shm_path), "%s/bc250_stats", tmp);
     } else {
-        strncpy(g_shm_path, "bc250_stats", sizeof(g_shm_path) - 1);
+        snprintf(g_shm_path, sizeof(g_shm_path), "%s", "bc250_stats");
     }
 #endif
 }
@@ -80,31 +177,29 @@ const char *bc250_telemetry_get_path(void) {
 int bc250_telemetry_init(void) {
     if (g_initialized && g_shm_ptr) return 0;
 
+    /* Reset cached path so tests or callers changing BC250_STATS_PATH after
+     * bc250_telemetry_close() pick up the new target cleanly. */
+    g_shm_path[0] = '\0';
     resolve_shm_path();
 
 #if HAVE_POSIX_SHM
-    /* Open or create the shared memory file with 0666 permissions so user tools can read it */
-    g_shm_fd = open(g_shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-    if (g_shm_fd < 0 && (errno == EACCES || errno == EPERM)) {
-        /* Fallback to /tmp if /dev/shm permission was denied */
-        const char *fallback = "/tmp/bc250_stats";
-        strncpy(g_shm_path, fallback, sizeof(g_shm_path) - 1);
-        g_shm_fd = open(g_shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    const int open_flags = O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW;
+    g_shm_fd = open(g_shm_path, open_flags, 0666);
+    if (g_shm_fd < 0 && (errno == EACCES || errno == EPERM || errno == ELOOP)) {
+        snprintf(g_shm_path, sizeof(g_shm_path), "%s", "/tmp/bc250_stats");
+        g_shm_fd = open(g_shm_path, open_flags, 0666);
     }
-    if (g_shm_fd < 0 && (errno == EACCES || errno == EPERM)) {
-        /* Multi-user fallback: user-specific /tmp/bc250_stats_<uid> */
+    if (g_shm_fd < 0 && (errno == EACCES || errno == EPERM || errno == ELOOP)) {
         snprintf(g_shm_path, sizeof(g_shm_path), "/tmp/bc250_stats_%u", (unsigned int)getuid());
-        g_shm_fd = open(g_shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        g_shm_fd = open(g_shm_path, open_flags, 0666);
     }
 
     if (g_shm_fd < 0) {
         return -1;
     }
 
-    /* Explicitly ensure 0666 permissions so user-level monitoring tools can read it regardless of umask */
     fchmod(g_shm_fd, 0666);
 
-    /* Size the file to fit the telemetry struct */
     size_t target_size = sizeof(bc250_telemetry_data_t);
     if (ftruncate(g_shm_fd, (off_t)target_size) != 0) {
         close(g_shm_fd);
@@ -138,11 +233,10 @@ void bc250_telemetry_update(const bc250_telemetry_data_t *snapshot) {
 
     /* Seqlock update: increment sequence to odd value before writing */
     uint32_t seq = atomic_load_explicit((_Atomic uint32_t *)&g_shm_ptr->sequence, memory_order_relaxed);
-    seq = (seq + 1) | 1;
+    seq = (seq + 1u) | 1u;
     atomic_store_explicit((_Atomic uint32_t *)&g_shm_ptr->sequence, seq, memory_order_release);
     atomic_thread_fence(memory_order_release);
 
-    /* Format human-readable ASCII summary into the initial text header buffer */
     const char *pname = snapshot->process_name[0] ? snapshot->process_name : "bc250";
 #if defined(__linux__)
     if (snapshot->process_name[0] == '\0' && program_invocation_short_name) {
@@ -150,36 +244,58 @@ void bc250_telemetry_update(const bc250_telemetry_data_t *snapshot) {
     }
 #endif
 
-    char summary_line[256];
-    snprintf(summary_line, sizeof(summary_line),
-             "[BC-250] %s (PID %u) | FPS: %.1f | GPU: %.2fms (EMA: %.2fms) | Tier: %u (%s) | %s | Dropped Prev: %llu\n",
-             pname,
-             snapshot->pid > 0 ? snapshot->pid : (uint32_t)getpid(),
-             snapshot->measured_fps > 0.0 ? snapshot->measured_fps : snapshot->target_fps,
-             snapshot->last_gpu_latency_ms,
-             snapshot->ema_gpu_latency_ms,
-             snapshot->current_tier,
-             snapshot->tier_name[0] ? snapshot->tier_name : "Active",
-             snapshot->is_async_compute ? "Async Compute" : "General Queue",
-             (unsigned long long)snapshot->dropped_frames_prevented);
+    double budget_pct = snapshot->budget_utilization_pct;
+    double ref_lat = snapshot->ema_gpu_latency_ms > 0.0
+                   ? snapshot->ema_gpu_latency_ms
+                   : (snapshot->last_gpu_latency_ms > 0.0
+                      ? snapshot->last_gpu_latency_ms
+                      : snapshot->total_frame_latency_ms);
+    if (budget_pct <= 0.0 && snapshot->frame_deadline_ms > 0.0 && ref_lat >= 0.0) {
+        budget_pct = (ref_lat / snapshot->frame_deadline_ms) * 100.0;
+    }
 
-    /* Copy ASCII summary into byte offset 0..255 */
+    char summary_line[256];
+    if (snapshot->codec_name[0] && snapshot->backend_name[0]) {
+        snprintf(summary_line, sizeof(summary_line),
+                 "[BC-250] %s (PID %u) | %s/%s %ux%u | FPS: %.1f | %.2fms (EMA %.2fms, p95 %.2fms) | Tier: %u (%s) | %s\n",
+                 pname,
+                 snapshot->pid > 0 ? snapshot->pid : (uint32_t)getpid(),
+                 snapshot->codec_name,
+                 snapshot->backend_name,
+                 snapshot->width,
+                 snapshot->height,
+                 snapshot->measured_fps > 0.0 ? snapshot->measured_fps : snapshot->target_fps,
+                 snapshot->total_frame_latency_ms > 0.0 ? snapshot->total_frame_latency_ms : snapshot->last_gpu_latency_ms,
+                 snapshot->ema_gpu_latency_ms,
+                 snapshot->p95_latency_ms,
+                 snapshot->current_tier,
+                 snapshot->tier_name[0] ? snapshot->tier_name : "Active",
+                 snapshot->is_async_compute ? "Async Compute" : "General Queue");
+    } else {
+        snprintf(summary_line, sizeof(summary_line),
+                 "[BC-250] %s (PID %u) | FPS: %.1f | GPU: %.2fms (EMA: %.2fms) | Tier: %u (%s) | %s | Dropped Prev: %llu\n",
+                 pname,
+                 snapshot->pid > 0 ? snapshot->pid : (uint32_t)getpid(),
+                 snapshot->measured_fps > 0.0 ? snapshot->measured_fps : snapshot->target_fps,
+                 snapshot->last_gpu_latency_ms,
+                 snapshot->ema_gpu_latency_ms,
+                 snapshot->current_tier,
+                 snapshot->tier_name[0] ? snapshot->tier_name : "Active",
+                 snapshot->is_async_compute ? "Async Compute" : "General Queue",
+                 (unsigned long long)snapshot->dropped_frames_prevented);
+    }
+
     memset(g_shm_ptr->text_summary, 0, sizeof(g_shm_ptr->text_summary));
     snprintf(g_shm_ptr->text_summary, sizeof(g_shm_ptr->text_summary), "%s", summary_line);
 
-    /* Copy structured metrics */
     g_shm_ptr->magic = BC250_TELEMETRY_MAGIC;
     g_shm_ptr->version = BC250_TELEMETRY_VERSION;
     g_shm_ptr->struct_size = (uint32_t)sizeof(bc250_telemetry_data_t);
     g_shm_ptr->pid = snapshot->pid > 0 ? snapshot->pid : (uint32_t)getpid();
     snprintf(g_shm_ptr->process_name, sizeof(g_shm_ptr->process_name), "%s", pname);
 
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-        g_shm_ptr->timestamp_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    } else {
-        g_shm_ptr->timestamp_ns = snapshot->timestamp_ns;
-    }
+    uint64_t now_ns = bc250_monotonic_ns();
+    g_shm_ptr->timestamp_ns = now_ns ? now_ns : snapshot->timestamp_ns;
 
     g_shm_ptr->last_gpu_latency_ms = snapshot->last_gpu_latency_ms;
     g_shm_ptr->ema_gpu_latency_ms = snapshot->ema_gpu_latency_ms;
@@ -207,22 +323,52 @@ void bc250_telemetry_update(const bc250_telemetry_data_t *snapshot) {
     g_shm_ptr->buffer_fullness = snapshot->buffer_fullness;
     g_shm_ptr->jitter_smoothing_active = snapshot->jitter_smoothing_active;
 
-    /* End seqlock update: increment sequence to even value with release barrier */
+    /* v3 fields */
+    g_shm_ptr->width = snapshot->width;
+    g_shm_ptr->height = snapshot->height;
+    snprintf(g_shm_ptr->codec_name, sizeof(g_shm_ptr->codec_name), "%s", snapshot->codec_name);
+    snprintf(g_shm_ptr->backend_name, sizeof(g_shm_ptr->backend_name), "%s", snapshot->backend_name);
+    g_shm_ptr->measured_bitrate_bps = snapshot->measured_bitrate_bps;
+    g_shm_ptr->last_encode_bytes = snapshot->last_encode_bytes;
+    g_shm_ptr->max_latency_ms = snapshot->max_latency_ms;
+    g_shm_ptr->p95_latency_ms = snapshot->p95_latency_ms;
+    g_shm_ptr->p99_latency_ms = snapshot->p99_latency_ms;
+    g_shm_ptr->budget_utilization_pct = budget_pct;
+    g_shm_ptr->intra_refresh_active = snapshot->intra_refresh_active;
+
     atomic_thread_fence(memory_order_release);
-    atomic_store_explicit((_Atomic uint32_t *)&g_shm_ptr->sequence, seq + 1, memory_order_release);
+    atomic_store_explicit((_Atomic uint32_t *)&g_shm_ptr->sequence, seq + 1u, memory_order_release);
 }
 
 int bc250_telemetry_read(bc250_telemetry_data_t *out_data) {
     if (!out_data) return -1;
 
+    if (!g_initialized) {
+        g_shm_path[0] = '\0';
+    }
     resolve_shm_path();
 
 #if HAVE_POSIX_SHM
-    int fd = open(g_shm_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(g_shm_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
 
-    size_t sz = sizeof(bc250_telemetry_data_t);
-    void *map = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+
+    const size_t min_v2_size = offsetof(bc250_telemetry_data_t, width);
+    if (st.st_size < (off_t)min_v2_size) {
+        close(fd);
+        return -1;
+    }
+
+    size_t map_sz = (st.st_size < (off_t)sizeof(bc250_telemetry_data_t))
+                    ? (size_t)st.st_size
+                    : sizeof(bc250_telemetry_data_t);
+
+    void *map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         close(fd);
         return -1;
@@ -230,29 +376,36 @@ int bc250_telemetry_read(bc250_telemetry_data_t *out_data) {
 
     const bc250_telemetry_data_t *shm = (const bc250_telemetry_data_t *)map;
 
-    /* Seqlock read with retries in case writer is actively updating */
     for (int retry = 0; retry < 10; retry++) {
         uint32_t s1 = atomic_load_explicit((_Atomic uint32_t *)&shm->sequence, memory_order_acquire);
-        if (s1 & 1) {
-            /* Writer is in the middle of writing; brief pause */
-            struct timespec pause_ts = { .tv_sec = 0, .tv_nsec = 100000 }; /* 0.1ms */
+        if (s1 & 1u) {
+            struct timespec pause_ts = { .tv_sec = 0, .tv_nsec = 100000 };
             nanosleep(&pause_ts, NULL);
             continue;
         }
 
+        memset(out_data, 0, sizeof(*out_data));
         atomic_thread_fence(memory_order_acquire);
-        memcpy(out_data, shm, sz);
+        memcpy(out_data, shm, map_sz);
         atomic_thread_fence(memory_order_acquire);
 
         uint32_t s2 = atomic_load_explicit((_Atomic uint32_t *)&shm->sequence, memory_order_acquire);
-        if (s1 == s2 && !(s1 & 1)) {
-            munmap(map, sz);
+        if (s1 == s2 && !(s1 & 1u)) {
+            munmap(map, map_sz);
             close(fd);
-            return (out_data->magic == BC250_TELEMETRY_MAGIC) ? 0 : -1;
+            if (out_data->magic != BC250_TELEMETRY_MAGIC) return -1;
+            if (out_data->version < 2) return -1;
+            if (out_data->version >= 3 && map_sz < sizeof(bc250_telemetry_data_t)) return -1;
+            out_data->text_summary[sizeof(out_data->text_summary) - 1] = '\0';
+            out_data->process_name[sizeof(out_data->process_name) - 1] = '\0';
+            out_data->tier_name[sizeof(out_data->tier_name) - 1] = '\0';
+            out_data->codec_name[sizeof(out_data->codec_name) - 1] = '\0';
+            out_data->backend_name[sizeof(out_data->backend_name) - 1] = '\0';
+            return 0;
         }
     }
 
-    munmap(map, sz);
+    munmap(map, map_sz);
     close(fd);
     return -1;
 #else
@@ -275,5 +428,6 @@ void bc250_telemetry_close(void) {
         g_shm_fd = -1;
     }
 #endif
+    g_shm_path[0] = '\0';
     g_initialized = false;
 }

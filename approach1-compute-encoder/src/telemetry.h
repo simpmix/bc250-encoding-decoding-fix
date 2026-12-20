@@ -1,4 +1,4 @@
-/* bc250-encoding-decoding-fix v0.5.2 - https://github.com/simpmix/bc250-encoding-decoding-fix */
+/* bc250-encoding-decoding-fix v0.5.8 - https://github.com/simpmix/bc250-encoding-decoding-fix */
 /*
  * Copyright (c) 2026 BC-250 Project Contributors
  * SPDX-License-Identifier: GPL-3.0-only
@@ -18,12 +18,13 @@ extern "C" {
 #endif
 
 #define BC250_TELEMETRY_MAGIC 0x30353242 /* "B250" in little-endian */
-#define BC250_TELEMETRY_VERSION 2
+#define BC250_TELEMETRY_VERSION 3
+#define BC250_TELEMETRY_LATENCY_WINDOW 128
 
 #define BC250_SHM_PATH_DEFAULT "/dev/shm/bc250_stats"
 
 /*
- * Dual-format telemetry structure:
+ * Dual-format telemetry structure (v3, backwards-compatible prefix with v2):
  * 1. Byte 0..255: Null-terminated human-readable ASCII summary string.
  *    Any tool or human running "cat /dev/shm/bc250_stats" or "head -n 1"
  *    instantly sees a live formatted telemetry line without binary noise.
@@ -38,7 +39,7 @@ typedef struct {
 
     /* Binary protocol identification */
     uint32_t magic;                 /* 0x30353242 ("B250") */
-    uint32_t version;               /* BC250_TELEMETRY_VERSION = 2 */
+    uint32_t version;               /* BC250_TELEMETRY_VERSION = 3 */
     uint32_t struct_size;           /* sizeof(bc250_telemetry_data_t) */
     uint32_t pid;                   /* Process ID */
     char process_name[32];          /* "sunshine", "obs", "ffmpeg", etc. */
@@ -76,7 +77,61 @@ typedef struct {
     uint32_t current_qp;
     int64_t buffer_fullness;
     uint32_t jitter_smoothing_active;
+
+    /* v3 extended metrics (appended after v2 layout for ABI compatibility) */
+    uint32_t width;
+    uint32_t height;
+    char codec_name[16];            /* "H.264", "HEVC", "HEVC10" */
+    char backend_name[24];          /* "x264", "x264-fallback", "compute", "x265", "hevc-cpu" */
+    uint32_t measured_bitrate_bps;  /* Rolling ~1s emitted bitrate in bits/sec */
+    uint32_t last_encode_bytes;     /* Size of most recent encoded access unit */
+    double max_latency_ms;          /* Peak observed encode latency in session */
+    double p95_latency_ms;          /* 95th percentile over rolling window */
+    double p99_latency_ms;          /* 99th percentile over rolling window */
+    double budget_utilization_pct;  /* EMA/last latency as % of frame_deadline_ms */
+    uint32_t intra_refresh_active;  /* 1 when periodic rolling intra-refresh is enabled */
 } bc250_telemetry_data_t;
+
+/*
+ * Fixed-size, zero-allocation rolling latency/bitrate/FPS tracker.
+ * Used across all H.264 and HEVC backends (compute, x264, x264-fallback, x265)
+ * so telemetry reflects real wall-clock spikes and emitted bitrate uniformly.
+ */
+typedef struct {
+    double samples_ms[BC250_TELEMETRY_LATENCY_WINDOW];
+    uint32_t head;
+    uint32_t count;
+    double max_ms;
+    uint64_t win_start_ns;
+    uint64_t win_bytes;
+    uint32_t win_frames;
+    double measured_fps;
+    uint32_t measured_bitrate_bps;
+} bc250_latency_tracker_t;
+
+/**
+ * Returns CLOCK_MONOTONIC timestamp in nanoseconds (0 on error).
+ */
+uint64_t bc250_monotonic_ns(void);
+
+/**
+ * Records a completed frame in the rolling latency & bitrate tracker.
+ */
+void bc250_latency_tracker_record(bc250_latency_tracker_t *tr,
+                                  double latency_ms,
+                                  size_t frame_bytes,
+                                  uint64_t now_ns);
+
+/**
+ * Computes p95, p99, max latency, rolling FPS, and rolling bitrate from tracker.
+ * Any output pointer may be NULL.
+ */
+void bc250_latency_tracker_snapshot(const bc250_latency_tracker_t *tr,
+                                    double *out_p95_ms,
+                                    double *out_p99_ms,
+                                    double *out_max_ms,
+                                    double *out_fps,
+                                    uint32_t *out_bitrate_bps);
 
 /**
  * Initializes telemetry shared-memory segment (/dev/shm/bc250_stats).
@@ -92,6 +147,7 @@ void bc250_telemetry_update(const bc250_telemetry_data_t *snapshot);
 
 /**
  * Reads telemetry data from shared memory.
+ * Accepts both v2 and v3 snapshots cleanly while rejecting truncated files.
  * Returns 0 on success, -1 on failure or uninitialized.
  */
 int bc250_telemetry_read(bc250_telemetry_data_t *out_data);
