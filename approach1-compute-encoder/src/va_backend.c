@@ -168,9 +168,28 @@ VAStatus bc250_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile, V
     return VA_STATUS_SUCCESS;
 }
 
+static VAStatus validate_config_entrypoint(VADriverContextP ctx, VAProfile profile,
+                                           VAEntrypoint entrypoint)
+{
+    VAEntrypoint entrypoints[MAX_ENTRYPOINTS];
+    int count = 0;
+    VAStatus status = bc250_QueryConfigEntrypoints(ctx, profile, entrypoints, &count);
+    if (status != VA_STATUS_SUCCESS)
+        return status;
+
+    for (int i = 0; i < count; i++) {
+        if (entrypoints[i] == entrypoint)
+            return VA_STATUS_SUCCESS;
+    }
+    return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+}
+
 VAStatus bc250_GetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint, VAConfigAttrib *attrib_list, int num_attribs) {
-    (void)ctx;
     if (!attrib_list) return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    VAStatus status = validate_config_entrypoint(ctx, profile, entrypoint);
+    if (status != VA_STATUS_SUCCESS)
+        return status;
 
     for (int i = 0; i < num_attribs; i++) {
         switch (attrib_list[i].type) {
@@ -274,8 +293,9 @@ VAStatus bc250_GetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEn
 }
 
 VAStatus bc250_CreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint, VAConfigAttrib *attrib_list, int num_attribs, VAConfigID *config_id) {
+    if (!ctx || !config_id) return VA_STATUS_ERROR_INVALID_PARAMETER;
     bc250_driver_data *data = get_driver_data(ctx);
-    if (!data || !config_id) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (!data) return VA_STATUS_ERROR_INVALID_PARAMETER;
 
     /* data->configs[i].attribs is a fixed-size array (see bc250_config in
      * va_backend.h). Without this check a caller-supplied num_attribs larger
@@ -284,6 +304,10 @@ VAStatus bc250_CreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoin
     if (num_attribs < 0 || (size_t)num_attribs > (sizeof(((bc250_config *)0)->attribs) / sizeof(VAConfigAttrib))) {
         return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
     }
+
+    VAStatus status = validate_config_entrypoint(ctx, profile, entrypoint);
+    if (status != VA_STATUS_SUCCESS)
+        return status;
 
     DRIVER_LOCK(data);
     for (int i = 0; i < MAX_CONFIGS; i++) {

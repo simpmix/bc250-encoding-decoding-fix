@@ -25,6 +25,9 @@ target_include_directories(test_va_api PRIVATE ../src ${Vulkan_INCLUDE_DIRS} ${L
 find_package(Threads REQUIRED)
 target_link_libraries(test_va_api PRIVATE bc250_drv_video ${Vulkan_LIBRARIES} ${LIBVA_LIBRARIES} ${DRM_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT} m)
 
+add_executable(test_va_config test_va_config.c)
+target_link_libraries(test_va_config PRIVATE bc250_drv_video Threads::Threads)
+
 # vaSyncSurface must not fail on a GPU fence-wait timeout (BC250_GPU_TIMEOUT_MS=1).
 add_executable(test_sync_timeout test_sync_timeout.c)
 target_include_directories(test_sync_timeout PRIVATE ../src ${Vulkan_INCLUDE_DIRS} ${LIBVA_INCLUDE_DIRS} ${DRM_INCLUDE_DIRS})
@@ -103,6 +106,7 @@ enable_testing()
 add_test(NAME BitstreamTest COMMAND test_bitstream)
 add_test(NAME CavlcUnitTest COMMAND test_cavlc)
 add_test(NAME VaApiDriverTest COMMAND test_va_api WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+add_test(NAME VaConfigTest COMMAND test_va_config)
 add_test(NAME SyncSurfaceTimeoutTest COMMAND test_sync_timeout WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 add_test(NAME PartialSliceTest COMMAND test_partial_slices)
 add_test(NAME EncodeBitstreamTest COMMAND test_encode WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
