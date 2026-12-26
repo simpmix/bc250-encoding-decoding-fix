@@ -1658,7 +1658,8 @@ static bool same_as_last(hevc_encoder_t *e)
     return same;
 }
 
-static int encode_core(hevc_encoder_t *encoder, uint8_t *output_buf, size_t output_size)
+static int encode_core(hevc_encoder_t *encoder, uint8_t *output_buf, size_t output_size,
+                       uint64_t start_ns)
 {
     bool is_idr = (encoder->frame_count % encoder->gop_size == 0) || encoder->force_idr || !encoder->has_ref;
     encoder->force_idr = false;
@@ -1909,6 +1910,15 @@ static int encode_core(hevc_encoder_t *encoder, uint8_t *output_buf, size_t outp
     encoder->frame_count++;
 
     bc250_telemetry_data_t telem = {0};
+    const uint64_t done_ns = bc250_monotonic_ns();
+    if (start_ns > 0 && done_ns >= start_ns) {
+        telem.total_frame_latency_ms = (double)(done_ns - start_ns) / 1e6;
+        bc250_latency_tracker_record(&encoder->telem_tracker, telem.total_frame_latency_ms,
+                                     total, done_ns);
+    }
+    bc250_latency_tracker_snapshot(&encoder->telem_tracker, &telem.p95_latency_ms,
+                                   &telem.p99_latency_ms, &telem.max_latency_ms,
+                                   NULL, &telem.measured_bitrate_bps);
     telem.target_fps = (double)encoder->fps;
     telem.measured_fps = encoder->rc.measured_fps > 0 ? encoder->rc.measured_fps : (double)encoder->fps;
     telem.target_bitrate = encoder->rc.target_bitrate;
@@ -2069,6 +2079,7 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
         return -1;
     }
 
+    const uint64_t start_ns = bc250_monotonic_ns();
     if (gpu_ctx && input_surface.y_plane != VK_NULL_HANDLE) {
         encoder->gpu = gpu_ctx;
         /* An eight-bit encoder reading a P010 surface, or the reverse,
@@ -2138,7 +2149,7 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
         memset(encoder->dl_uv, 128, (size_t)(encoder->width / 2) * (encoder->height / 2) * 2);
     }
 
-    return encode_core(encoder, output_buf, output_size);
+    return encode_core(encoder, output_buf, output_size, start_ns);
 }
 
 int hevc_encoder_encode_raw(hevc_encoder_t *encoder,
@@ -2148,6 +2159,7 @@ int hevc_encoder_encode_raw(hevc_encoder_t *encoder,
 {
     if (!encoder || !output_buf || !y_plane || !uv_plane) return -1;
 
+    const uint64_t start_ns = bc250_monotonic_ns();
     /* A row is `width` samples; at ten bits a sample is two bytes. */
     const size_t row = (size_t)encoder->width * (encoder->bit_depth > 8 ? 2 : 1);
     for (uint32_t y = 0; y < encoder->height; y++)
@@ -2155,5 +2167,5 @@ int hevc_encoder_encode_raw(hevc_encoder_t *encoder,
     for (uint32_t y = 0; y < encoder->height / 2; y++)
         memcpy(encoder->dl_uv + (size_t)y * row, uv_plane + (size_t)y * uv_pitch, row);
 
-    return encode_core(encoder, output_buf, output_size);
+    return encode_core(encoder, output_buf, output_size, start_ns);
 }
