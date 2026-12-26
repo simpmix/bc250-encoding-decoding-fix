@@ -174,6 +174,7 @@ int main(void) {
      * native VA surfaces and no-attribute allocation. */
     {
         VASurfaceID import_surfaces[1];
+        assert(unsetenv("BC250_ENABLE_DMABUF_IMPORT") == 0);
 
         /* No attrib_list at all (FFmpeg's own vaCreateSurfaces2 call shape) must succeed */
         status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 64, 64,
@@ -200,9 +201,31 @@ int main(void) {
         prime2_attrib.flags = VA_SURFACE_ATTRIB_SETTABLE;
         prime2_attrib.value.type = VAGenericValueTypeInteger;
         prime2_attrib.value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+        VADRMPRIMESurfaceDescriptor prime2_desc = {
+            .fourcc = VA_FOURCC_NV12, .width = 64, .height = 64,
+        };
+        VASurfaceAttrib prime2_attribs[] = {
+            prime2_attrib,
+            { .type = VASurfaceAttribExternalBufferDescriptor,
+              .flags = VA_SURFACE_ATTRIB_SETTABLE,
+              .value = { .type = VAGenericValueTypePointer, .value.p = &prime2_desc } },
+        };
+        import_surfaces[0] = VA_INVALID_ID;
         status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 64, 64,
-                                               import_surfaces, 1, &prime2_attrib, 1);
+                                               import_surfaces, 1, prime2_attribs, 2);
         assert(status == VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+        assert(import_surfaces[0] == VA_INVALID_ID);
+        assert(setenv("BC250_ENABLE_DMABUF_IMPORT", "1", 1) == 0);
+        status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 64, 64,
+                                               import_surfaces, 1, prime2_attribs, 2);
+        assert(status == VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+        assert(import_surfaces[0] == VA_INVALID_ID);
+        assert(unsetenv("BC250_ENABLE_DMABUF_IMPORT") == 0);
+        /* The caller can retry through its upload path after import is declined. */
+        status = ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 64, 64,
+                                               import_surfaces, 1, &native_attrib, 1);
+        assert(status == VA_STATUS_SUCCESS);
+        assert(ctx.vtable->vaDestroySurfaces(&ctx, import_surfaces, 1) == VA_STATUS_SUCCESS);
 
         /* Older single-plane DRM_PRIME must also be rejected */
         VASurfaceAttrib prime1_attrib;
