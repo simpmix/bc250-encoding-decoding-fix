@@ -18,7 +18,7 @@ This project solves this by delivering:
 6. **4K Wavefront H.264 Decoding**: Wavefront processing scaled to full picture height with persistent scratch allocation and SSE2 vectorization, eliminating condition variable synchronization barriers.
 7. **Low-Latency Bitrate & Jitter Smoothing**: Adaptive rate control enhancements handling sudden network bandwidth drops without macroblocking or packet spikes.
 8. **Real-Time Observability & Atomic Telemetry**: Multi-user shared-memory telemetry (`/dev/shm/bc250_stats`, `/tmp/bc250_stats_<uid>`) with lockless C11 seqlock synchronization and interactive terminal stats viewer `bc250_stats`.
-9. **Bit-Exact VA-API Video Decoders (`VAEntrypointVLD`)**: Threaded H.264 and HEVC decoding on the Zen 2 CPU. The reported reference comparisons passed 90 of 90 H.264 cases and 146 of 147 HEVC cases.
+9. **Bit-Exact VA-API Video Decoders (`VAEntrypointVLD`)**: Threaded H.264 and HEVC decoding on the Zen 2 CPU. The standalone H.264 synthetic suite passes 67 of 67 cases against FFmpeg. The reported HEVC conformance result is 146 of 147 official vectors.
 10. **Low-Latency Game & VR Streaming**: Pre-tuned presets and passive thread policies for Sunshine / Moonlight (1080p60/1440p) and WiVRn wireless VR streaming (~36ms motion-to-photon latency, ~190 Mbps throughput).
 11. **Hardware Audio Clock Fix**: DKMS kernel module repairing the missing DisplayPort/HDMI audio clock.
 
@@ -49,8 +49,8 @@ Bit-exact conformance against official ITU JCT-VC test streams and reference dec
 
 | Codec | Resolution | Threads / Topology | Throughput (FPS) | Conformance Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **H.264** | 1080p (CRF 23) | 1 thread | **68.4 fps** | 100% Bit-Exact (90/90 pass) |
-| **H.264** | 1080p (CRF 23) | 8 threads (multi-slice) | **156.2 – 181.5 fps** | 100% Bit-Exact (90/90 pass) |
+| **H.264** | 1080p (CRF 23) | 1 thread | **68.4 fps** | 67 of 67 bit-exact (standalone synthetic suite) |
+| **H.264** | 1080p (CRF 23) | 8 threads (multi-slice) | **156.2 – 181.5 fps** | 67 of 67 bit-exact (standalone synthetic suite) |
 | **H.265 / HEVC** | 1080p | Multi-threaded (Wavefront + In-Flight) | **323+ fps** (3.3x speedup) | **146 of 147 Bit-Exact (99.3%)** |
 | **H.265 / HEVC** | 4K (2160p) | Multi-threaded (Wavefront + In-Flight) | **164+ fps** (5.8x speedup) | **146 of 147 Bit-Exact (99.3%)** |
 

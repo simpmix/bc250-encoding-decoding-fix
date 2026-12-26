@@ -16,6 +16,12 @@ static void destroy_display(VADisplayContextP display)
     free(display);
 }
 
+/* Older libva versions call this unconditionally in vaDisplayIsValid(). */
+static int display_is_valid(VADisplayContextP display)
+{
+    return display->pDriverContext != NULL;
+}
+
 #if VA_CHECK_VERSION(1, 20, 0)
 static VAStatus get_driver_names(VADisplayContextP display, char **names, unsigned *count)
 {
@@ -52,6 +58,7 @@ VADisplay vaGetDisplayDRM(int fd)
         return NULL;
     }
     display->vaDestroy = destroy_display;
+    display->vaIsValid = display_is_valid;
 #if VA_CHECK_VERSION(1, 20, 0)
     display->vaGetDriverNames = get_driver_names;
 #else
