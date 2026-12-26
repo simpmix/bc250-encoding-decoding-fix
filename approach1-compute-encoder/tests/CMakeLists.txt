@@ -28,6 +28,12 @@ target_link_libraries(test_va_api PRIVATE bc250_drv_video ${Vulkan_LIBRARIES} ${
 add_executable(test_va_config test_va_config.c)
 target_link_libraries(test_va_config PRIVATE bc250_drv_video Threads::Threads)
 
+add_executable(test_dmabuf_sync test_dmabuf_sync.c)
+target_link_libraries(test_dmabuf_sync PRIVATE bc250_drv_video ${Vulkan_LIBRARIES})
+
+add_library(va_headless_display MODULE va_headless_display.c)
+target_link_libraries(va_headless_display PRIVATE ${LIBVA_LIBRARIES})
+
 # vaSyncSurface must not fail on a GPU fence-wait timeout (BC250_GPU_TIMEOUT_MS=1).
 add_executable(test_sync_timeout test_sync_timeout.c)
 target_include_directories(test_sync_timeout PRIVATE ../src ${Vulkan_INCLUDE_DIRS} ${LIBVA_INCLUDE_DIRS} ${DRM_INCLUDE_DIRS})
@@ -107,6 +113,8 @@ add_test(NAME BitstreamTest COMMAND test_bitstream)
 add_test(NAME CavlcUnitTest COMMAND test_cavlc)
 add_test(NAME VaApiDriverTest COMMAND test_va_api WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 add_test(NAME VaConfigTest COMMAND test_va_config)
+add_test(NAME DmabufSyncTest COMMAND test_dmabuf_sync WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+set_tests_properties(DmabufSyncTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 add_test(NAME SyncSurfaceTimeoutTest COMMAND test_sync_timeout WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 add_test(NAME PartialSliceTest COMMAND test_partial_slices)
 add_test(NAME EncodeBitstreamTest COMMAND test_encode WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
