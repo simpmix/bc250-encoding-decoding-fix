@@ -43,6 +43,9 @@ done
 for tool in ffmpeg ffprobe python3 timeout; do
     command -v "$tool" >/dev/null || die "$tool is required."
 done
+source "$(dirname -- "${BASH_SOURCE[0]}")/ffmpeg_compat.sh"
+ffmpeg_set_passthrough
+
 for item in bc250_drv_video.so bc250_stats gpu_contention gpu_contention.comp.spv \
             tests/test_va_api tests/test_dmabuf_sync; do
     [[ -f "$build/$item" ]] || die "Missing $item in $build. Build with BUILD_TESTS and BUILD_GPU_CONTENTION enabled."
@@ -71,6 +74,7 @@ unset BC250_ENABLE_DMABUF_IMPORT BC250_DUMP_BITSTREAM BC250_DUMP_INPUT_FRAMES
 {
     printf 'render_node=%s\npci_slot=%s\nkernel=%s\nwidth=1280\nheight=720\nfps=%s\nframes=%s\nduty_target_pct=%s\n' \
         "$device" "$pci" "$(uname -r)" "$fps" "$frames" "$duty"
+    printf 'ffmpeg_frame_timing=%s\n' "${ffmpeg_passthrough[*]}"
     sha256sum -- "$build/bc250_drv_video.so"
     ffmpeg -version
 } > "$out/environment.txt"
@@ -134,7 +138,7 @@ run_encode() {
         bash -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' _ "$base.pid" \
         ffmpeg -nostdin -v verbose -xerror -vaapi_device "$device" -re \
         -f lavfi -i "testsrc2=size=1280x720:rate=$fps,trim=end_frame=$frames" \
-        -vf "format=$format,hwupload" -vsync 0 -c:v "${codec}_vaapi" -profile:v "$profile" \
+        -vf "format=$format,hwupload" "${ffmpeg_passthrough[@]}" -c:v "${codec}_vaapi" -profile:v "$profile" \
         "${quality[@]}" -f "$extension" "$base.$extension" > "$base.encode.log" 2>&1 &
     encode_pid=$!
     local encode_status=0
@@ -158,7 +162,7 @@ run_encode() {
     ffprobe -v error -select_streams v:0 -show_entries stream=profile,pix_fmt -of json \
         "$base.$extension" > "$base.probe.json" || return 1
     ffmpeg -nostdin -v error -xerror -err_detect explode -c:v "$codec" -i "$base.$extension" \
-        -vsync 0 -f framecrc "$base.framecrc" 2> "$base.decode.log" || return 1
+        "${ffmpeg_passthrough[@]}" -f framecrc "$base.framecrc" 2> "$base.decode.log" || return 1
     [[ ! -s "$base.decode.log" ]] || return 1
 
     python3 - "$base" "$active_pid" "$frames" "$fps" "$pixel_format" "$profile" <<'PY'

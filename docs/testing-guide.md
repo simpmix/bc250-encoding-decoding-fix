@@ -70,6 +70,12 @@ The standard cases run headless with software Vulkan. The x264 and x265 tests ar
 
 `./tools/test_decoder_pixels.sh approach1-compute-encoder/build` generates its own H.264 Baseline/High and HEVC Main/Main 10 streams. It compares normalized active samples both through the standalone decoders and through FFmpeg's VA-API path against the FFmpeg software decoder, including frame order. The test-only display frontend lets the VA-API driver run against software Vulkan without a DRM render node.
 
+Pass a render node as the second argument to run the same pixel comparison through the board's DRM display frontend with the locally built driver:
+
+```sh
+./tools/test_decoder_pixels.sh approach1-compute-encoder/build /dev/dri/renderD128
+```
+
 ## BC-250 qualification
 
 Use a local build and a render node for PCI ID `1002:13fe`. The script uses process-local driver and shader paths and writes results in a new directory. It needs FFmpeg, FFprobe, Python 3, and an existing working Mesa Vulkan setup.

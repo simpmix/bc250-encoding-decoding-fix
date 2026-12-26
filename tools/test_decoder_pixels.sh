@@ -3,12 +3,39 @@
 set -euo pipefail
 
 tools=$(cd -- "$(dirname -- "$0")" && pwd)
+if [[ ${1:-} == --help || $# -gt 2 ]]; then
+    printf 'Usage: %s [BUILD_DIR [/dev/dri/renderDNNN]]\n' "${0##*/}"
+    if [[ ${1:-} == --help ]]; then exit 0; fi
+    exit 2
+fi
 build=$(cd -- "${1:-"$tools/../approach1-compute-encoder/build"}" && pwd)
-display="$build/tests/libva_headless_display.so"
-if [[ ! -f "$display" || ! -f "$build/bc250_drv_video.so" ]]; then
-    printf 'Build the driver and its tests in %s first.\n' "$build" >&2
+if [[ ! -f "$build/bc250_drv_video.so" ]]; then
+    printf 'Build the driver in %s first.\n' "$build" >&2
     exit 1
 fi
+vaapi_env=(env -u LD_PRELOAD LIBVA_DRIVER_NAME=bc250 LIBVA_DRIVERS_PATH="$build" BC250_SHADER_DIR="$build")
+if [[ $# == 2 ]]; then
+    device=$(realpath -e -- "$2")
+    if [[ ! $device =~ ^/dev/dri/renderD[0-9]+$ || ! -c $device || ! -r $device || ! -w $device ]]; then
+        printf 'A readable and writable DRM render node is required.\n' >&2
+        exit 1
+    fi
+    printf 'VA-API display: DRM render node %s\n' "$device"
+else
+    device=/dev/null
+    display="$build/tests/libva_headless_display.so"
+    if [[ ! -f $display ]]; then
+        printf 'Build the headless display test in %s first.\n' "$build" >&2
+        exit 1
+    fi
+    vaapi_env+=(LD_PRELOAD="$display" BC250_NO_EXPORT=1)
+    printf 'VA-API display: headless test frontend\n'
+fi
+
+source "$tools/ffmpeg_compat.sh"
+ffmpeg_set_passthrough
+printf 'FFmpeg frame timing: %s\n' "${ffmpeg_passthrough[*]}"
+
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -31,25 +58,21 @@ check_pixels() {
         -f lavfi -i "testsrc2=size=${width}x${height}:rate=24" \
         -frames:v "$frames" -pix_fmt "$format" "$@" "$stream"
     "$work/$decoder" "$stream" "$work/$name.bc250.yuv"
-    # Ubuntu 22.04's FFmpeg 4.x uses -vsync for passthrough.
     ffmpeg -v error -nostdin -xerror -err_detect explode -i "$stream" \
-        -vsync 0 -pix_fmt "$format" -f rawvideo "$work/$name.ffmpeg.yuv"
+        "${ffmpeg_passthrough[@]}" -pix_fmt "$format" -f rawvideo "$work/$name.ffmpeg.yuv"
     if [[ $(wc -c < "$work/$name.ffmpeg.yuv") -ne "$expected_bytes" ]]; then
         printf '%s: reference size does not match %s complete frames\n' "$name" "$frames" >&2
         return 1
     fi
     cmp "$work/$name.bc250.yuv" "$work/$name.ffmpeg.yuv"
 
-    # Only the display frontend is shimmed. FFmpeg uses its regular VA-API
-    # parser, the built driver decodes each picture, and Vulkan backs the
-    # driver surfaces. The two format filters normalize into active planar
-    # samples (including the P010 to planar 10-bit bit shift).
-    if ! LD_PRELOAD="$display" LIBVA_DRIVER_NAME=bc250 LIBVA_DRIVERS_PATH="$build" \
-        BC250_SHADER_DIR="$build" BC250_NO_EXPORT=1 \
+    # The format filters normalize the download into active planar samples,
+    # including the P010 to planar 10-bit bit shift.
+    if ! "${vaapi_env[@]}" \
         ffmpeg -v error -nostdin -xerror -err_detect explode -filter_threads 1 \
-        -hwaccel vaapi -hwaccel_device /dev/null -hwaccel_output_format vaapi \
+        -hwaccel vaapi -hwaccel_device "$device" -hwaccel_output_format vaapi \
         -i "$stream" -vf "hwdownload,format=$upload_format,format=$format" \
-        -vsync 0 -f rawvideo "$work/$name.vaapi.yuv"; then
+        "${ffmpeg_passthrough[@]}" -f rawvideo "$work/$name.vaapi.yuv"; then
         printf '%s: VA-API decode failed\n' "$name" >&2
         return 1
     fi
