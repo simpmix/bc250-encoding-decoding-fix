@@ -67,6 +67,7 @@ for z in "$ZIPS"/*.zip; do
         noref=$((noref + 1)); continue
     fi
 
+    : > "$T/ours.yuv"
     # FFmpeg rejects unequal component depths before decoding TSUNEQBD.
     # Compare the complete native-depth output with the published YUV digest.
     if [[ $name == TSUNEQBD_A_MAIN10* ]]; then
@@ -89,8 +90,7 @@ for z in "$ZIPS"/*.zip; do
         noref=$((noref + 1)); continue
     fi
 
-    "$BIN" "$stream" "$T/ours.yuv" > "$T/log" 2>&1
-    if [ ! -s "$T/ours.yuv" ]; then
+    if ! "$BIN" "$stream" "$T/ours.yuv" > "$T/log" 2>&1 || [ ! -s "$T/ours.yuv" ]; then
         why=$(grep -oE '\^ .*' "$T/log" | sed 's/^\^ //' | sort -u | head -1)
         [ -n "$why" ] || why="nothing came out"
         printf '  %-34s REFUSED: %s\n' "$name" "$why"
