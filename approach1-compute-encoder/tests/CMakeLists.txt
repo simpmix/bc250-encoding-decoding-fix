@@ -31,6 +31,9 @@ if(BC250_WITH_VPX)
     target_compile_definitions(test_va_config PRIVATE BC250_HAVE_VPX)
 endif()
 
+add_executable(test_va_color test_va_color.c)
+target_link_libraries(test_va_color PRIVATE bc250_drv_video)
+
 add_executable(test_va_profiles test_va_profiles.c)
 target_link_libraries(test_va_profiles PRIVATE bc250_drv_video)
 
@@ -119,6 +122,8 @@ add_test(NAME BitstreamTest COMMAND test_bitstream)
 add_test(NAME CavlcUnitTest COMMAND test_cavlc)
 add_test(NAME VaApiDriverTest COMMAND test_va_api WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 add_test(NAME VaConfigTest COMMAND test_va_config)
+add_test(NAME VaColorTest COMMAND test_va_color WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+set_tests_properties(VaColorTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 add_test(NAME VaProfilesTest COMMAND test_va_profiles WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 set_tests_properties(VaProfilesTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 add_test(NAME DmabufSyncTest COMMAND test_dmabuf_sync WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

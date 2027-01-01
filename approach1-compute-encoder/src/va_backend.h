@@ -129,6 +129,7 @@ struct bc250_context {
         int has_source;
         int has_src_rect;
         int has_dst_rect;
+        int color_flags;
     } vpp_state;
 
     /* Encoders & Decoders */

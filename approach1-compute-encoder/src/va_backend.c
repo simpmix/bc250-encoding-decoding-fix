@@ -1303,6 +1303,24 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                 return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
             }
 
+            /* P010 is a storage format. Require explicit BT.2020 NCL
+             * with PQ input and an SDR target before mapping HDR10. */
+            const VAProcColorProperties *in = &pp->input_color_properties;
+            const VAProcColorProperties *out = &pp->output_color_properties;
+            bool hdr10 = pp->surface_color_standard == VAProcColorStandardExplicit &&
+                         in->colour_primaries == 9 && in->matrix_coefficients == 9 &&
+                         in->transfer_characteristics == 16;
+            bool sdr = pp->output_color_standard == VAProcColorStandardBT709 ||
+                       pp->output_color_standard == VAProcColorStandardNone ||
+                       (pp->output_color_standard == VAProcColorStandardExplicit &&
+                        out->colour_primaries == 1 && out->matrix_coefficients == 1 &&
+                        out->transfer_characteristics == 1);
+            int flags = hdr10 && sdr ? GPU_VPP_HDR10 : 0;
+            if (in->color_range == VA_SOURCE_RANGE_FULL) flags |= GPU_VPP_INPUT_FULL;
+            if (out->color_range == VA_SOURCE_RANGE_FULL ||
+                (out->color_range == VA_SOURCE_RANGE_UNKNOWN && (flags & GPU_VPP_INPUT_FULL)))
+                flags |= GPU_VPP_OUTPUT_FULL;
+            c->vpp_state.color_flags = flags;
             c->vpp_state.source = pp->surface;
             c->vpp_state.has_source = 1;
 
@@ -1716,8 +1734,8 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             return VA_STATUS_ERROR_INVALID_PARAMETER;
         }
 
-        const int rc = gpu_compute_video_proc(&data->gpu, &from->image, sr,
-                                              &surf->image, dr);
+        const int rc = gpu_compute_video_proc_color(&data->gpu, &from->image, sr,
+                                                    &surf->image, dr, c->vpp_state.color_flags);
         if (rc == 0) {
             surf->gpu_work_pending = 1;
             surf->gpu_slot = gpu_compute_submitted_slot(&data->gpu);
@@ -2503,7 +2521,9 @@ VAStatus bc250_QueryVideoProcPipelineCaps(VADriverContextP ctx, VAContextID cont
     /* The caller reads these through the pointers below, so they outlive
      * the call: static, like every other driver does it. */
     static uint32_t formats[] = { VA_FOURCC_NV12, VA_FOURCC_P010 };
-    static VAProcColorStandardType standards[] = { VAProcColorStandardNone };
+    static VAProcColorStandardType standards[] = {
+        VAProcColorStandardNone, VAProcColorStandardBT709, VAProcColorStandardExplicit
+    };
 
     memset(pipeline_caps, 0, sizeof(*pipeline_caps));
 
@@ -2515,9 +2535,9 @@ VAStatus bc250_QueryVideoProcPipelineCaps(VADriverContextP ctx, VAContextID cont
     pipeline_caps->num_forward_references = 0;
     pipeline_caps->num_backward_references = 0;
     pipeline_caps->input_color_standards = standards;
-    pipeline_caps->num_input_color_standards = 1;
+    pipeline_caps->num_input_color_standards = sizeof(standards) / sizeof(standards[0]);
     pipeline_caps->output_color_standards = standards;
-    pipeline_caps->num_output_color_standards = 1;
+    pipeline_caps->num_output_color_standards = pipeline_caps->num_input_color_standards;
     /* Scaling and cropping only. No rotation, no mirroring, no blending:
      * every one of those would be a shader that does not exist. */
     pipeline_caps->rotation_flags = 1u << VA_ROTATION_NONE;

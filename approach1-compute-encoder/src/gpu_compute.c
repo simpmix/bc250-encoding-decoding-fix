@@ -1619,6 +1619,7 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
     layout_info.pSetLayouts = &ctx->intra_wavefront_desc_layout;
     vkCreatePipelineLayout(ctx->device, &layout_info, NULL, &ctx->intra_wavefront_layout);
 
+    pc_range.size = sizeof(uint32_t) * 12;
     layout_info.pSetLayouts = &ctx->vpp_desc_layout;
     vkCreatePipelineLayout(ctx->device, &layout_info, NULL, &ctx->vpp_layout);
 
@@ -1732,7 +1733,7 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
         vkDestroyShaderModule(ctx->device, vpp10_shader, NULL);
     }
 
-    VkShaderModule vpp_tonemap_shader = load_spirv_shader(ctx->device, "video_proc_tonemap.comp.spv");
+    VkShaderModule vpp_tonemap_shader = load_spirv_shader(ctx->device, "video_proc_p010_to_nv12.comp.spv");
     if (vpp_tonemap_shader != VK_NULL_HANDLE) {
         ctx->vpp_pipeline_tonemap = create_compute_pipeline(ctx->device, vpp_tonemap_shader, ctx->vpp_layout);
         vkDestroyShaderModule(ctx->device, vpp_tonemap_shader, NULL);
@@ -3715,6 +3716,13 @@ int gpu_compute_video_proc(gpu_context_t *ctx,
                            gpu_image_t *src, const int src_rect[4],
                            gpu_image_t *dst, const int dst_rect[4])
 {
+    return gpu_compute_video_proc_color(ctx, src, src_rect, dst, dst_rect, 0);
+}
+
+int gpu_compute_video_proc_color(gpu_context_t *ctx,
+                                  gpu_image_t *src, const int src_rect[4],
+                                  gpu_image_t *dst, const int dst_rect[4], int flags)
+{
     VkPipeline pipeline = VK_NULL_HANDLE;
     if (src->format == dst->format) {
         pipeline = (dst->format == GPU_IMAGE_P010) ? ctx->vpp_pipeline10 : ctx->vpp_pipeline;
@@ -3752,10 +3760,16 @@ int gpu_compute_video_proc(gpu_context_t *ctx,
     update_storage_image_descriptor(ctx->device, ctx->vpp_desc_set, 2, dst->y_view);
     update_storage_image_descriptor(ctx->device, ctx->vpp_desc_set, 3, dst->uv_view);
 
-    const int32_t pc[10] = {
+    int peak = 0;
+    if (src->format != dst->format) {
+        if (bc250_env_long("BC250_VPP_DITHER", 0, 1, 1)) flags |= GPU_VPP_DITHER;
+        if (flags & GPU_VPP_HDR10)
+            peak = bc250_env_long("BC250_HDR_PEAK_NITS", 100, 10000, 1000);
+    }
+    const int32_t pc[12] = {
         sx, sy, sw, sh,
         dx, dy, dw, dh,
-        (int32_t)dst->width, (int32_t)dst->height
+        (int32_t)dst->width, (int32_t)dst->height, flags, peak
     };
 
     vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
