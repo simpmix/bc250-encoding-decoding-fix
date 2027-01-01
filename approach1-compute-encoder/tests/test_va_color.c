@@ -39,7 +39,12 @@ static void check(VADriverContextP ctx, VAContextID id, VASurfaceID *s,
             uint8_t *row = (uint8_t *)ptr + im.offsets[p] + y * im.pitches[p];
             for (int x = 0; x < W; ++x) {
                 int value = expected[p ? 1 + (x & 1) : 0];
-                if (ramp) value += (x + 5*y) % 128;
+                if (ramp) {
+                    value += (x + 5*y) % 128;
+                    /* A half-code offset rounds up on alternate Bayer cells. */
+                    if (input[p ? 1 + (x & 1) : 0] % 4 == 2)
+                        value += (y ^ (x >> p)) & 1;
+                }
                 assert(abs(row[x] - value) <= (ramp ? 0 : 1));
             }
         }
@@ -66,6 +71,7 @@ int main(void)
     };
     assert(!setenv("BC250_VPP_DITHER", "1", 1));
     check(&ctx, id, s, &pp, (int[]){64, 128, 384}, (int[]){16, 32, 96}, true);
+    check(&ctx, id, s, &pp, (int[]){66, 130, 386}, (int[]){16, 32, 96}, true);
     check(&ctx, id, s, &pp, (int[]){940, 512, 512}, (int[]){235, 128, 128}, false);
     pp.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
     pp.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;

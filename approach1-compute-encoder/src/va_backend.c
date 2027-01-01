@@ -2530,7 +2530,7 @@ VAStatus bc250_QueryVideoProcPipelineCaps(VADriverContextP ctx, VAContextID cont
     pipeline_caps->num_input_color_standards = sizeof(standards) / sizeof(standards[0]);
     pipeline_caps->output_color_standards = standards;
     pipeline_caps->num_output_color_standards = pipeline_caps->num_input_color_standards;
-    /* Scaling and cropping only. No rotation, no mirroring, no blending:
+    /* Scaling, cropping and P010 to NV12. No rotation, mirroring or blending:
      * every one of those would be a shader that does not exist. */
     pipeline_caps->rotation_flags = 1u << VA_ROTATION_NONE;
     pipeline_caps->blend_flags = 0;

@@ -30,6 +30,20 @@ int main(void)
                 VAContextID id;
                 assert(!bc250_CreateContext(&ctx, config, 160*k, 96*k, VA_PROGRESSIVE,
                                             NULL, 0, &id));
+                if (profiles[i] == VAProfileVP8Version0_3 ||
+                    profiles[i] == VAProfileVP9Profile0 || profiles[i] == VAProfileJPEGBaseline) {
+                    VASurfaceID surface;
+                    VABufferID buf;
+                    uint8_t byte = 0;
+                    assert(!bc250_CreateSurfaces(&ctx, 160*k, 96*k, VA_RT_FORMAT_YUV420, 1, &surface));
+                    assert(!bc250_BeginPicture(&ctx, id, surface));
+                    assert(!bc250_CreateBuffer(&ctx, id, VAPictureParameterBufferType,
+                                               1, 1, &byte, &buf));
+                    assert(bc250_RenderPicture(&ctx, id, &buf, 1) == VA_STATUS_ERROR_INVALID_BUFFER);
+                    assert(!bc250_DestroyBuffer(&ctx, buf));
+                    assert(bc250_EndPicture(&ctx, id) == VA_STATUS_ERROR_INVALID_PARAMETER);
+                    assert(!bc250_DestroySurfaces(&ctx, &surface, 1));
+                }
                 assert(!bc250_DestroyContext(&ctx, id));
             }
             assert(!bc250_DestroyConfig(&ctx, config));
