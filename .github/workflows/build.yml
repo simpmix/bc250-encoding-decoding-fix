@@ -60,6 +60,15 @@ jobs:
         fi
         echo "✓ Driver verified clean: zero hard-coded DT_NEEDED dependencies on x264/x265"
 
+    - name: Load the default and x265-disabled VA-API modules
+      run: |
+        cmake -S approach1-compute-encoder -B "$RUNNER_TEMP/no-x265" \
+          -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBC250_WITH_X265=OFF
+        cmake --build "$RUNNER_TEMP/no-x265" --target bc250_drv_video --parallel "$(nproc)"
+        for build in approach1-compute-encoder/build "$RUNNER_TEMP/no-x265"; do
+          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$build/bc250_drv_video.so"
+        done
+
     - name: Run Test Suite
       run: |
         # No continue-on-error / fallback here on purpose: a real test failure

@@ -89,6 +89,7 @@ cd approach1-compute-encoder
     -DCMAKE_INSTALL_PREFIX=%{_prefix} \
     -DLIBVA_DRIVERS_PATH=%{_libdir}/dri \
     -DBC250_WITH_X264=%{?with_x264:ON}%{!?with_x264:OFF} \
+    -DBC250_WITH_X265=%{?with_x265:ON}%{!?with_x265:OFF} \
     -DBUILD_TESTS=OFF
 %cmake_build
 

@@ -138,7 +138,7 @@ if(X264_FOUND)
 endif()
 
 # The libx265 backend, when the driver was built with it.
-if(X265_FOUND)
+if(BC250_WITH_X265 AND X265_FOUND)
     add_executable(test_x265 test_x265.c)
     target_include_directories(test_x265 PRIVATE ../src ${X265_INCLUDE_DIRS})
     target_link_libraries(test_x265 PRIVATE bc250_drv_video ${CMAKE_DL_LIBS} ${Vulkan_LIBRARIES} ${LIBVA_LIBRARIES} ${DRM_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT} m)
