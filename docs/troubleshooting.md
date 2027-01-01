@@ -305,7 +305,7 @@ When playing HEVC/H.265 files (such as *Big Buck Bunny* or MP4/MKV video streams
 ## 14. Official 147 JCT-VC HEVC Conformance Vectors & Long-Term Reference Frames
 
 ### Enhancements in v0.5.0+
-* **146 of 147 Vectors Passing**: JCT-VC conformance increased from 111/147 to **146/147 (99.3%)** bit-exact across both standalone testing and hardware VA-API on the BC-250 (`tools/test_vaapi_conformance.sh`).
+* The standalone decoder matches **147/147** JCT-VC vectors. Through FFmpeg VA-API, **146/147** match and one is out of scope because the client rejects unequal component depths before submission.
 * **Long-Term References & List Modification**: Implemented normative ITU-T H.265 sections 7.3.6.1 and 7.3.6.2. Motion vectors referencing long-term frames (`VA_PICTURE_HEVC_LONG_TERM_REFERENCE`) are correctly protected from scaling.
 * **Quantization Matrices**: Full scaling list support from `VAIQMatrixBufferHEVC` and Table 7-6 defaults.
 * **PCM Coding Units**: Supported and decoded bit-exact.

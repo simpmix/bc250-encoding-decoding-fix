@@ -18,7 +18,7 @@ This project solves this by delivering:
 6. **4K Wavefront H.264 Decoding**: Wavefront processing scaled to full picture height with persistent scratch allocation and SSE2 vectorization, eliminating condition variable synchronization barriers.
 7. **Low-Latency Bitrate & Jitter Smoothing**: Adaptive rate control enhancements handling sudden network bandwidth drops without macroblocking or packet spikes.
 8. **Real-Time Observability & Atomic Telemetry**: Multi-user shared-memory telemetry (`/dev/shm/bc250_stats`, `/tmp/bc250_stats_<uid>`) with lockless C11 seqlock synchronization and interactive terminal stats viewer `bc250_stats`.
-9. **Bit-Exact VA-API Video Decoders (`VAEntrypointVLD`)**: Threaded H.264 and HEVC decoding on the Zen 2 CPU. The standalone H.264 synthetic suite passes 67 of 67 cases against FFmpeg. The reported HEVC conformance result is 146 of 147 official vectors.
+9. **Bit-Exact VA-API Video Decoders (`VAEntrypointVLD`)**: Threaded H.264 and HEVC decoding on the Zen 2 CPU. The standalone H.264 synthetic suite passes 67 of 67 cases against FFmpeg. HEVC matches 147/147 official vectors standalone and 146/147 through FFmpeg VA-API.
 10. **Low-Latency Game & VR Streaming**: Pre-tuned presets and passive thread policies for Sunshine / Moonlight (1080p60/1440p) and WiVRn wireless VR streaming (~36ms motion-to-photon latency, ~190 Mbps throughput).
 11. **Hardware Audio Clock Fix**: DKMS kernel module repairing the missing DisplayPort/HDMI audio clock.
 
@@ -54,7 +54,7 @@ Bit-exact conformance against official ITU JCT-VC test streams and reference dec
 | **H.265 / HEVC** | 1080p | Multi-threaded (Wavefront + In-Flight) | **323+ fps** (3.3x speedup) | **146 of 147 Bit-Exact (99.3%)** |
 | **H.265 / HEVC** | 4K (2160p) | Multi-threaded (Wavefront + In-Flight) | **164+ fps** (5.8x speedup) | **146 of 147 Bit-Exact (99.3%)** |
 
-*(Note: The sole unmapped test vector, `TSUNEQBD_A_MAIN10`, specifies differing bit depths for luma and chroma, which FFmpeg itself does not support).*
+The standalone HEVC decoder matches all 147 vectors. FFmpeg rejects the mixed luma/chroma depths in `TSUNEQBD_A_MAIN10` before VA submission, leaving 146 comparable vectors on that path.
 
 ## Supported Codec Matrix
 
@@ -71,6 +71,12 @@ Bit-exact conformance against official ITU JCT-VC test streams and reference dec
 | `VAProfileNone` | `VAEntrypointVideoProc` | Vulkan Compute Scaler & Cropping | 4096x2160 (4K) |
 
 \* HEVC decode also limits width × height to 35,651,584 luma samples per picture (HEVC Level 6.2).
+
+### Experimental codecs and color conversion
+
+The [testing guide](docs/testing-guide.md#optional-vp8-vp9-and-jpeg-decoding) covers opt-in VA decoding for VP8 and VP9 Profile 0 via libvpx and baseline 4:2:0 MJPEG via TurboJPEG. These CPU backends upload NV12 to Vulkan. Both require a separate build option and `BC250_EXPERIMENTAL_PROFILES=1`. The default driver has neither dependency. AV1 is available in the hybrid FFmpeg test via dav1d and SVT-AV1.
+
+P010 → NV12 uses SDR depth conversion with ordered dithering by default. Explicit PQ/BT.2020 input can be tone-mapped to BT.709. See [color metadata and settings](docs/testing-guide.md#p010-to-nv12-color-checks).
 
 ## Quick Installation
 
@@ -193,9 +199,9 @@ To display real-time BC-250 encode latency, governor tiers, framerate, and bitra
    # Decode test (Hardware VA-API decode)
    ffmpeg -hwaccel vaapi -vaapi_device /dev/dri/renderD128 -i test_enc.mp4 -f null -
    ```
-4. Run official JCT-VC HEVC conformance test suite (146 of 147 bitstreams):
+4. Run official JCT-VC HEVC conformance test suite (147 standalone, 146 through FFmpeg VA-API):
    ```bash
-   # Test all 147 vectors directly through the driver via VA-API:
+   # Test FFmpeg-compatible vectors through the driver via VA-API:
    ./tools/test_vaapi_conformance.sh
 
    # Test standalone HEVC decoder:
