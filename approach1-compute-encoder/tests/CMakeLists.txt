@@ -134,6 +134,7 @@ add_test(NAME HevcMcUnitTest COMMAND test_hevc_mc)
 add_test(NAME RateControlFallbackTest COMMAND test_rate_control_fallback)
 add_test(NAME TelemetryStatsTest COMMAND test_telemetry)
 add_test(NAME FFmpegStatusTest COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_ffmpeg_status.sh)
+add_test(NAME BootRedirectTest COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_boot_redirect.sh)
 
 # The libx264 backend, when the driver was built with it.
 if(X264_FOUND)
