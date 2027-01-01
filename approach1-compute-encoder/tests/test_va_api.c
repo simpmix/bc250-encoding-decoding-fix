@@ -280,6 +280,18 @@ int main(void) {
         assert(status == VA_STATUS_SUCCESS);
         ctx.vtable->vaDestroySurfaces(&ctx, import_surfaces, 1);
 
+        /* Older FFmpeg native pools can supply pixel format and memory
+         * values without populating the generic value type tags. */
+        VASurfaceAttrib pool[] = {
+            { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+              .value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA },
+            { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+              .value.value.i = VA_FOURCC_NV12 },
+        };
+        assert(!ctx.vtable->vaCreateSurfaces2(&ctx, VA_RT_FORMAT_YUV420, 64, 64,
+                                               import_surfaces, 1, pool, 2));
+        assert(!ctx.vtable->vaDestroySurfaces(&ctx, import_surfaces, 1));
+
         /* External DRM_PRIME_2 DMA-BUF (Gamescope request) must be rejected without BC250_ENABLE_DMABUF_IMPORT=1 */
         VASurfaceAttrib prime2_attrib;
         memset(&prime2_attrib, 0, sizeof(prime2_attrib));

@@ -564,6 +564,7 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
                               VASurfaceID *surfaces, unsigned int num_surfaces,
                               VASurfaceAttrib *attrib_list, unsigned int num_attribs) {
     const void *descriptor = NULL;
+    bool descriptor_is_pointer = false;
     const unsigned requested_format = format;
     uint32_t pixel_format = 0;
     int mem_type = 0;
@@ -571,16 +572,11 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
     if (attrib_list && num_attribs > 0) {
         for (unsigned int i = 0; i < num_attribs; i++) {
             if (attrib_list[i].type == VASurfaceAttribMemoryType) {
-                if (attrib_list[i].value.type != VAGenericValueTypeInteger)
-                    return VA_STATUS_ERROR_INVALID_PARAMETER;
                 mem_type = attrib_list[i].value.value.i;
             } else if (attrib_list[i].type == VASurfaceAttribExternalBufferDescriptor) {
-                if (attrib_list[i].value.type != VAGenericValueTypePointer)
-                    return VA_STATUS_ERROR_INVALID_PARAMETER;
+                descriptor_is_pointer = attrib_list[i].value.type == VAGenericValueTypePointer;
                 descriptor = attrib_list[i].value.value.p;
             } else if (attrib_list[i].type == VASurfaceAttribPixelFormat) {
-                if (attrib_list[i].value.type != VAGenericValueTypeInteger)
-                    return VA_STATUS_ERROR_INVALID_PARAMETER;
                 uint32_t fourcc = (uint32_t)attrib_list[i].value.value.i;
                 pixel_format = fourcc;
                 if (fourcc == VA_FOURCC_P010) {
@@ -603,7 +599,7 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
     const VASurfaceAttribExternalBuffers *ext_bufs = descriptor;
     uintptr_t prime_fd;
     if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) {
-        if (!opt_in || !surfaces || num_surfaces != 1 ||
+        if (!opt_in || !descriptor_is_pointer || !surfaces || num_surfaces != 1 ||
             !prime2_layout(descriptor, requested_format, width, height,
                            pixel_format, &translated, &prime_fd))
             return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
