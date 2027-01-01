@@ -3,14 +3,25 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Benchmark encoder performance
 
-echo "Generating test video pattern..."
-ffmpeg -y -f lavfi -i testsrc=duration=10:size=1920x1080:rate=60 test_input.y4m &>/dev/null
+set -eu
 
-echo "Benchmarking Software x264..."
-time ffmpeg -y -i test_input.y4m -c:v libx264 -preset fast test_out_x264.mp4 &>/dev/null
+# Keep timing on stderr and show FFmpeg errors without its progress output.
+run_stage() {
+    local stage="$1" output="$2"; shift 2
+    echo "$stage..."
+    if ! ffmpeg -v error -xerror -y "$@" "$output" || [ ! -s "$output" ]; then
+        echo "$stage failed or produced no output" >&2
+        return 1
+    fi
+}
 
-echo "Benchmarking VA-API (VCN/Compute Shim)..."
-# Assuming our compute shim exposes standard vaapi
-time ffmpeg -y -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi -i test_input.y4m -c:v h264_vaapi test_out_vaapi.mp4 &>/dev/null
+run_stage "Generating test video pattern" test_input.y4m \
+    -f lavfi -i testsrc=duration=10:size=1920x1080:rate=60 -pix_fmt yuv420p
+time run_stage "Benchmarking Software x264" test_out_x264.mp4 \
+    -i test_input.y4m -c:v libx264 -preset fast
+# Y4M is a software input. Upload it explicitly for the VA-API encoder.
+time run_stage "Benchmarking VA-API" test_out_vaapi.mp4 \
+    -vaapi_device "${VAAPI_DEVICE:-/dev/dri/renderD128}" -i test_input.y4m \
+    -vf 'format=nv12,hwupload' -c:v h264_vaapi
 
 echo "Benchmark complete."

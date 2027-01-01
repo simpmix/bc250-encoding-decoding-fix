@@ -17,34 +17,30 @@
 # "Error reinitializing filters" long before the driver is involved.
 set -u
 export LIBVA_DRIVER_NAME=bc250
-T=$(mktemp -d)
+T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 
 passed=0
 failed=0
 
-check() {
-    local name="$1"; shift
-    local source="$1"; shift
-
-    ffmpeg -v error -y -f lavfi -i "$source" "$@" \
-           -pix_fmt yuv420p -f h264 "$T/s.264" 2>/dev/null
-    if [ ! -s "$T/s.264" ]; then
-        printf '  %-44s ffmpeg produced no stream\n' "$name"
-        failed=$((failed + 1)); return
+# Preserve FFmpeg's status even when it left a nonempty partial file.
+run_stage() {
+    local stage="$1" output="$2"; shift 2
+    rm -f "$output" || return 1
+    if ! ffmpeg -v error -xerror -y "$@" "$output" 2>"$T/err" || [ ! -s "$output" ]; then
+        printf '  %-44s %s failed or produced no output\n' "$name" "$stage"
+        grep -v '^\[bc250-gpu\]' "$T/err" | head -5 >&2
+        return 1
     fi
+}
 
-    ffmpeg -v error -y -i "$T/s.264" -f rawvideo -pix_fmt yuv420p \
-           "$T/sw.yuv" 2>/dev/null
+check() {
+    local name="$1" source="$2"; shift 2
 
-    local err
-    err=$(ffmpeg -v error -y -hwaccel vaapi -hwaccel_output_format vaapi \
-                 -i "$T/s.264" -vf 'hwdownload,format=nv12' \
-                 -pix_fmt yuv420p -f rawvideo "$T/hw.yuv" 2>&1 \
-          | grep -v '^\[bc250-gpu\]' | head -2)
-
-    if [ ! -s "$T/hw.yuv" ]; then
-        printf '  %-44s NOTHING CAME OUT: %s\n' "$name" "$err"
+    if ! run_stage generator "$T/s.264" -f lavfi -i "$source" "$@" -pix_fmt yuv420p -f h264 ||
+       ! run_stage reference "$T/sw.yuv" -i "$T/s.264" -f rawvideo -pix_fmt yuv420p ||
+       ! run_stage VA-API "$T/hw.yuv" -hwaccel vaapi -hwaccel_output_format vaapi \
+             -i "$T/s.264" -vf 'hwdownload,format=nv12' -pix_fmt yuv420p -f rawvideo; then
         failed=$((failed + 1)); return
     fi
     if cmp -s "$T/sw.yuv" "$T/hw.yuv"; then
