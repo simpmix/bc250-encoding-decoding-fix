@@ -3726,16 +3726,8 @@ int gpu_compute_video_proc(gpu_context_t *ctx,
     if (pipeline == VK_NULL_HANDLE) return -1;
     if (!src->y_view || !src->uv_view || !dst->y_view || !dst->uv_view) return -1;
 
-    /* ⚠️ Even origins and even sizes. A 4:2:0 plane has one chroma sample
-     * per two-by-two luma block, so an odd rectangle has no chroma to
-     * write for half of its edge - and the shader's own chroma step
-     * assumes the origin is even. Rounded here, once, rather than argued
-     * about in the shader. */
-    const int sx = src_rect[0] & ~1, sy = src_rect[1] & ~1;
-    const int sw = src_rect[2] & ~1, sh = src_rect[3] & ~1;
-    const int dx = dst_rect[0] & ~1, dy = dst_rect[1] & ~1;
-    const int dw = dst_rect[2] & ~1, dh = dst_rect[3] & ~1;
-    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return -1;
+    if (!gpu_vpp_rect_valid(src_rect, src->width, src->height) ||
+        !gpu_vpp_rect_valid(dst_rect, dst->width, dst->height)) return -1;
 
     VkCommandBuffer cmd_buf = ctx->cmd_bufs[ctx->current_buf];
     if (gpu_compute_begin_picture(ctx, *dst) != 0) return -1;
@@ -3753,15 +3745,16 @@ int gpu_compute_video_proc(gpu_context_t *ctx,
     update_storage_image_descriptor(ctx->device, ctx->vpp_desc_set, 3, dst->uv_view);
 
     const int32_t pc[10] = {
-        sx, sy, sw, sh,
-        dx, dy, dw, dh,
+        src_rect[0], src_rect[1], src_rect[2], src_rect[3],
+        dst_rect[0], dst_rect[1], dst_rect[2], dst_rect[3],
         (int32_t)dst->width, (int32_t)dst->height
     };
 
     vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->vpp_layout, 0, 1, &ctx->vpp_desc_set, 0, NULL);
     vkCmdPushConstants(cmd_buf, ctx->vpp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-    vkCmdDispatch(cmd_buf, ((uint32_t)dw + 15) / 16, ((uint32_t)dh + 15) / 16, 1);
+    vkCmdDispatch(cmd_buf, ((uint32_t)dst_rect[2] + 15) / 16,
+                  ((uint32_t)dst_rect[3] + 15) / 16, 1);
     insert_compute_barrier(cmd_buf);
 
     if (gpu_compute_end_picture(ctx) != 0) return -1;

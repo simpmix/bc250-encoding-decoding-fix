@@ -1180,6 +1180,7 @@ VAStatus bc250_BeginPicture(VADriverContextP ctx, VAContextID context, VASurface
     wait_decoded(data, render_target);
     bc250_context *c = &data->contexts[context];
     c->current_render_target = render_target;
+    if (c->vpp) c->vpp_state.has_source = 0;
     c->coded_buf_id = VA_INVALID_ID;
     c->last_packed_header_type = 0;
 
@@ -1277,6 +1278,12 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
             if (b->size < sizeof(VAProcPipelineParameterBuffer)) continue;
 
             const VAProcPipelineParameterBuffer *pp = b->data;
+
+            if (pp->num_additional_outputs) {
+                c->vpp_state.has_source = 0;
+                DRIVER_UNLOCK(data);
+                return VA_STATUS_ERROR_INVALID_PARAMETER;
+            }
 
             /* Filters are advertised as none, so a caller asking for one
              * is asking for something this driver said it cannot do. */
@@ -1696,9 +1703,9 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             dr[2] = c->vpp_state.dst_rect.width;
             dr[3] = c->vpp_state.dst_rect.height;
         }
-        if (sr[0] < 0 || sr[1] < 0 || dr[0] < 0 || dr[1] < 0
-            || sr[0] + sr[2] > from->width || sr[1] + sr[3] > from->height
-            || dr[0] + dr[2] > surf->width || dr[1] + dr[3] > surf->height) {
+        if (!gpu_vpp_rect_valid(sr, from->width, from->height) ||
+            !gpu_vpp_rect_valid(dr, surf->width, surf->height)) {
+            c->vpp_state.has_source = 0;
             DRIVER_UNLOCK(data);
             return VA_STATUS_ERROR_INVALID_PARAMETER;
         }
