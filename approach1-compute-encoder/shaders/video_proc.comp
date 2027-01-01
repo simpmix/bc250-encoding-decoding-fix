@@ -114,8 +114,8 @@ void main()
 
     /* One chroma sample per two-by-two luma block. ⚠️ Driven by the
      * position inside the destination rectangle, not by the parity of the
-     * absolute coordinate: the C side has already rounded the rectangle's
-     * origin to an even number, because an odd one cannot be expressed in
+     * absolute coordinate: the C side has already checked that the
+     * origin is even, because an odd one cannot be expressed in
      * a 4:2:0 plane at all. */
     if (((rel.x | rel.y) & 1) == 0) {
         ivec2 cout = (pc.dst.xy + rel) >> 1;

@@ -26,6 +26,93 @@
 # comment in bc250-vaapi-boot-redirect.service for what that cost once.
 set -uo pipefail
 
+# Keep the backup on the same filesystem as the slot. On ostree both
+# disappear with the /usr overlay, so a new deployment starts clean.
+bc250_is_redirect() {
+    [[ -L $1 && $(readlink -- "$1") == */bc250_drv_video.so ]]
+}
+
+bc250_has_original() {
+    [[ -d $1 && ! -L $1 ]] || return 1
+    if [[ -L $1/original || -f $1/original ]]; then
+        [[ ! -e $1/absent ]]
+    else
+        [[ -f $1/absent && ! -L $1/absent ]]
+    fi
+}
+
+bc250_missing_original() {
+    echo "Cannot identify the original $1. Leaving the redirect in place." >&2
+    echo "Disable the boot redirect and reinstall your distro's Mesa VA-API package" >&2
+    echo "(or reboot on ostree), then retry removal." >&2
+    return 1
+}
+
+bc250_apply_redirect() (
+    local target=$1 driver=$2 state="$1.bc250-backup" tmp
+    if bc250_is_redirect "$target"; then
+        bc250_has_original "$state" || { bc250_missing_original "$target"; return 1; }
+        [[ $(readlink -- "$target") != "$driver" ]] || return 0
+    elif [[ -e $state || -L $state ]]; then
+        echo "Driver slot changed since installation. Leaving $target alone." >&2
+        return 1
+    fi
+
+    tmp=$(mktemp -d "$target.bc250.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    ln -s -- "$driver" "$tmp/link" || return 1
+    if ! bc250_is_redirect "$target"; then
+        mkdir -m 700 "$tmp/state" || return 1
+        if [[ -L $target || -f $target ]]; then
+            cp -a -- "$target" "$tmp/state/original" || return 1
+        elif [[ ! -e $target ]]; then
+            touch "$tmp/state/absent" || return 1
+        else
+            echo "Unexpected file type at $target" >&2
+            return 1
+        fi
+        mv -T -- "$tmp/state" "$state" || return 1
+    fi
+    mv -Tf -- "$tmp/link" "$target"
+)
+
+bc250_restore_redirect() {
+    local target=$1 state="$1.bc250-backup" dry=${2:-0}
+    if ! bc250_is_redirect "$target"; then
+        # Mesa may have installed a new file since the redirect was applied.
+        # Retire only our saved state. Never replace the new driver.
+        [[ -e $state || -L $state ]] || return 0
+        [[ -e $target || -L $target ]] || {
+            echo "Missing $target. Check the saved original in $state." >&2
+            return 1
+        }
+        echo "Leaving replacement at $target intact."
+        [[ $dry == 0 ]] || return 0
+        bc250_has_original "$state" || return 1
+        rm -f -- "$state/original" "$state/absent" && rmdir -- "$state"
+        return $?
+    fi
+
+    bc250_has_original "$state" || { bc250_missing_original "$target"; return 1; }
+    if [[ $dry == 1 ]]; then
+        echo "[dry-run] would restore $target from $state"
+        return 0
+    fi
+    if [[ ! -w $(dirname "$target") ]] && command -v rpm-ostree >/dev/null 2>&1; then
+        timeout 30 rpm-ostree usroverlay || return 1
+    fi
+    if [[ -f $state/absent ]]; then
+        rm -- "$target" "$state/absent" || return 1
+    else
+        mv -Tf -- "$state/original" "$target" || return 1
+    fi
+    rmdir -- "$state" || return 1
+    echo "Restored the original state of $target"
+}
+
+# The two uninstallers source just the functions above.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+
 TARGET=/usr/lib64/dri/radeonsi_drv_video.so
 
 CANDIDATES=(
@@ -52,13 +139,11 @@ fi
 
 for dir in "${CANDIDATES[@]}"; do
     if [ -f "$dir/bc250_drv_video.so" ]; then
-        if ln -sfn "$dir/bc250_drv_video.so" "$TARGET"; then
+        if bc250_apply_redirect "$TARGET" "$dir/bc250_drv_video.so"; then
             echo "bc250-vaapi-redirect: $TARGET -> $dir/bc250_drv_video.so"
             exit 0
         fi
-        echo "bc250-vaapi-redirect: found the driver at $dir but could not write" >&2
-        echo "$TARGET (is /usr still read-only?). VA-API will fall back to the" >&2
-        echo "stock driver; nothing else is affected." >&2
+        echo "Could not apply the BC-250 redirect at $TARGET." >&2
         exit 1
     fi
 done

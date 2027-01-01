@@ -52,6 +52,39 @@ rm_path() {
 
 FOUND_ANY=0
 
+# ------------------------------------------------------- boot redirect unit
+hdr "Boot-time driver redirect (Sunshine/Steam Link workaround)"
+note "A systemd unit that re-points the system's radeonsi VA-API slot at this"
+note "driver on every boot, for clients whose environment libva ignores."
+UNIT=bc250-vaapi-boot-redirect.service
+if systemctl list-unit-files 2>/dev/null | grep -q "^$UNIT"; then
+    FOUND_ANY=1
+    if [ "$DRY" -eq 1 ]; then
+        echo "  ${c_dim}[dry-run] would stop/disable/unmask${c_off} $UNIT"
+    else
+        systemctl stop "$UNIT" 2>/dev/null
+        systemctl disable "$UNIT" 2>/dev/null
+        systemctl unmask "$UNIT" 2>/dev/null
+        act "$UNIT (stopped, disabled, unmasked)"
+    fi
+else
+    skip "$UNIT"
+fi
+# Restore first. A missing legacy backup must not leave a dangling symlink
+# after the driver removal below.
+source "$(dirname "${BASH_SOURCE[0]}")/bc250-vaapi-redirect-apply.sh" || exit 1
+TARGET=/usr/lib64/dri/radeonsi_drv_video.so
+if bc250_is_redirect "$TARGET" || [[ -e $TARGET.bc250-backup ]]; then
+    FOUND_ANY=1
+    bc250_restore_redirect "$TARGET" "$DRY" || exit 1
+fi
+
+for f in /etc/systemd/system/$UNIT /etc/systemd/system/$UNIT.disabled \
+         /etc/bc250-vaapi-redirect-apply.sh /etc/bc250-uninstall-vaapi-boot-redirect.sh; do
+    if [ -e "$f" ]; then FOUND_ANY=1; rm_path "$f"; else skip "$f"; fi
+done
+[ "$DRY" -eq 0 ] && systemctl daemon-reload 2>/dev/null
+
 # ---------------------------------------------------------------- driver .so
 hdr "1. Driver binaries"
 note "The .so each installer copied into libva's driver search directories."
@@ -164,56 +197,8 @@ if [ -f /etc/environment ] && grep -q '^LIBVA_DRIVERS_PATH=' /etc/environment 2>
     grep -n '^LIBVA_DRIVERS_PATH=' /etc/environment | sed 's/^/      /'
 fi
 
-# ------------------------------------------------------- boot redirect unit
-hdr "4. Boot-time driver redirect (Sunshine/Steam Link workaround)"
-note "A systemd unit that re-points the system's radeonsi VA-API slot at this"
-note "driver on every boot, for clients whose environment libva ignores."
-UNIT=bc250-vaapi-boot-redirect.service
-if systemctl list-unit-files 2>/dev/null | grep -q "^$UNIT"; then
-    FOUND_ANY=1
-    if [ "$DRY" -eq 1 ]; then
-        echo "  ${c_dim}[dry-run] would stop/disable/unmask${c_off} $UNIT"
-    else
-        systemctl stop "$UNIT" 2>/dev/null
-        systemctl disable "$UNIT" 2>/dev/null
-        systemctl unmask "$UNIT" 2>/dev/null
-        act "$UNIT (stopped, disabled, unmasked)"
-    fi
-else
-    skip "$UNIT"
-fi
-for f in /etc/systemd/system/$UNIT /etc/systemd/system/$UNIT.disabled \
-         /etc/bc250-vaapi-redirect-apply.sh /etc/bc250-uninstall-vaapi-boot-redirect.sh; do
-    if [ -e "$f" ]; then FOUND_ANY=1; rm_path "$f"; else skip "$f"; fi
-done
-[ "$DRY" -eq 0 ] && systemctl daemon-reload 2>/dev/null
-
-# ------------------------------------------- restore the stock radeonsi slot
-hdr "5. System radeonsi VA-API driver"
-note "Only touched if it currently points at us. On an ostree system a reboot"
-note "would restore /usr anyway; this makes the machine correct right now."
-TARGET=/usr/lib64/dri/radeonsi_drv_video.so
-if [ -L "$TARGET" ] && readlink "$TARGET" | grep -q bc250_drv_video; then
-    FOUND_ANY=1
-    if [ "$DRY" -eq 1 ]; then
-        echo "  ${c_dim}[dry-run] would restore${c_off} $TARGET (currently -> $(readlink "$TARGET"))"
-    else
-        if [ ! -w "$(dirname "$TARGET")" ] && command -v rpm-ostree >/dev/null 2>&1; then
-            timeout 30 rpm-ostree usroverlay >/dev/null 2>&1 || true
-        fi
-        STOCK=$(ls /usr/lib64/libgallium*.so 2>/dev/null | head -1)
-        if [ -n "$STOCK" ]; then
-            ln -sfn "../$(basename "$STOCK")" "$TARGET" && act "$TARGET -> ../$(basename "$STOCK") (stock Mesa)"
-        else
-            rm -f "$TARGET" && act "$TARGET (no stock libgallium found to restore; a reboot restores /usr on ostree)"
-        fi
-    fi
-else
-    skip "$TARGET (not pointing at bc250)"
-fi
-
 # --------------------------------------------------------------- not ours
-hdr "6. Not removed by this script"
+hdr "4. Not removed by this script"
 note "audio-fix is a DKMS kernel module with its own uninstaller:"
 echo "      sudo ./audio-fix/uninstall_dkms.sh"
 note "Anything you set by hand (a Sunshine/WiVRn unit override, a systemd"

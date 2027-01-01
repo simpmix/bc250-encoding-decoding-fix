@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +47,7 @@ typedef struct {
 
     /* Atomic sequence counter (odd = writer updating, even = stable) */
     uint32_t sequence;
+    uint32_t reserved_timestamp;    /* Explicit x86_64 padding on both ABIs */
     uint64_t timestamp_ns;          /* Monotonic timestamp in nanoseconds */
 
     /* Real-time encode latencies (milliseconds) */
@@ -85,12 +87,59 @@ typedef struct {
     char backend_name[24];          /* "x264", "x264-fallback", "compute", "x265", "hevc-cpu" */
     uint32_t measured_bitrate_bps;  /* Rolling ~1s emitted bitrate in bits/sec */
     uint32_t last_encode_bytes;     /* Size of most recent encoded access unit */
+    uint32_t reserved_latency;
     double max_latency_ms;          /* Peak observed encode latency in session */
     double p95_latency_ms;          /* 95th percentile over rolling window */
     double p99_latency_ms;          /* 99th percentile over rolling window */
     double budget_utilization_pct;  /* EMA/last latency as % of frame_deadline_ms */
     uint32_t intra_refresh_active;  /* 1 when periodic rolling intra-refresh is enabled */
+    uint32_t reserved_tail;
 } bc250_telemetry_data_t;
+
+#ifndef __cplusplus
+_Static_assert(offsetof(bc250_telemetry_data_t, sequence) == 304, "telemetry sequence offset");
+_Static_assert(offsetof(bc250_telemetry_data_t, timestamp_ns) == 312, "telemetry timestamp offset");
+_Static_assert(offsetof(bc250_telemetry_data_t, width) == 484, "telemetry v2 prefix");
+_Static_assert(offsetof(bc250_telemetry_data_t, max_latency_ms) == 544, "telemetry latency offset");
+_Static_assert(sizeof(bc250_telemetry_data_t) == 584, "telemetry v3 wire size");
+#endif
+
+enum { BC250_V2_I386_SIZE = 480, BC250_V3_I386_SIZE = 572 };
+
+/* Only normalize a private copy after checking the seqlock. Old i386 writers
+ * used four-byte alignment for uint64_t and double. Their sequence and size
+ * fields are at the same offsets, so we can expand the two ranges in place,
+ * moving the tail first. Check the declared size to distinguish truncated
+ * x86_64 snapshots from genuine i386 files of the same length. */
+static inline int bc250_telemetry_normalize(bc250_telemetry_data_t *t, size_t bytes) {
+    if (t->magic != BC250_TELEMETRY_MAGIC || t->struct_size > bytes) return -1;
+    const size_t prefix = offsetof(bc250_telemetry_data_t, width);
+    unsigned char *raw = (unsigned char *)t;
+    if (t->version == 2) {
+        if (t->struct_size != BC250_V2_I386_SIZE && t->struct_size != prefix &&
+            t->struct_size != 488) return -1; /* v2 with x86_64 tail padding */
+    } else if (t->version != 3 ||
+               (t->struct_size != BC250_V3_I386_SIZE && t->struct_size != sizeof(*t))) {
+        return -1;
+    }
+
+    if (t->struct_size == BC250_V3_I386_SIZE) {
+        memmove(raw + 544, raw + 536, BC250_V3_I386_SIZE - 536);
+        t->reserved_latency = t->reserved_tail = 0;
+    }
+    if (t->struct_size == BC250_V2_I386_SIZE || t->struct_size == BC250_V3_I386_SIZE) {
+        const size_t end = t->version == 2 ? BC250_V2_I386_SIZE : 536;
+        memmove(raw + 312, raw + 308, end - 308);
+        t->reserved_timestamp = 0;
+    }
+    if (t->version == 2) memset(raw + prefix, 0, sizeof(*t) - prefix);
+    t->text_summary[sizeof(t->text_summary) - 1] = '\0';
+    t->process_name[sizeof(t->process_name) - 1] = '\0';
+    t->tier_name[sizeof(t->tier_name) - 1] = '\0';
+    t->codec_name[sizeof(t->codec_name) - 1] = '\0';
+    t->backend_name[sizeof(t->backend_name) - 1] = '\0';
+    return 0;
+}
 
 /*
  * Fixed-size, zero-allocation rolling latency/bitrate/FPS tracker.

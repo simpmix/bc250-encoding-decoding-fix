@@ -452,15 +452,16 @@ int gpu_compute_upload_p010(gpu_context_t *ctx, gpu_image_t *image,
                             const uint16_t *uv_plane, int uv_pitch,
                             int width, int height);
 
-/* Scale and crop `src` into `dst`, both two-plane YUV 4:2:0 of the same
- * bit depth, bilinear. The rectangles are in LUMA samples; their origins
- * and sizes are rounded to even numbers on the way in, because an odd one
- * cannot be expressed in a 4:2:0 plane.
- *
- * This is the whole of VAEntrypointVideoProc in this driver: no filters,
- * no colour conversion. There is nothing to convert between, since every
- * surface it hands out is NV12 or P010.
- *
+/* NV12 and P010 share one chroma sample per 2x2 block. The shaders
+ * require complete blocks and cannot represent partially covered edges. */
+static inline bool gpu_vpp_rect_valid(const int r[4], int width, int height)
+{
+    return r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0 &&
+           !((r[0] | r[1] | r[2] | r[3]) & 1) &&
+           r[0] <= width - r[2] && r[1] <= height - r[3];
+}
+
+/* Scale and crop using even-aligned rectangles in luma samples.
  * Submits, waits, and returns 0 or -1. The work is a few hundred
  * microseconds and the descriptor set is shared, so it does not overlap
  * with itself.

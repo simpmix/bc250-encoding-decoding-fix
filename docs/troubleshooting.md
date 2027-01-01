@@ -241,6 +241,21 @@ sudo ./tools/bc250_uninstall.sh
 cd audio-fix && sudo ./uninstall_dkms.sh
 ```
 
+### Removing only the optional boot redirect
+
+Run `sudo ./tools/uninstall_vaapi_boot_redirect.sh` to keep the BC-250 driver
+installed. Both uninstallers restore the original file, exact symlink, or
+empty slot from `/usr/lib64/dri/radeonsi_drv_video.so.bc250-backup`. Keep
+that directory while the redirect is active. A newer Mesa replacement is
+left in place.
+
+If an older redirect has no backup, removal stops before deleting the
+BC-250 driver. Disable the boot unit with
+`sudo systemctl disable --now bc250-vaapi-boot-redirect.service`, then
+reinstall the distribution package that provides `radeonsi_drv_video.so`.
+On an ostree deployment, reboot to discard the temporary overlay instead.
+Verify the stock file is back and rerun the uninstaller.
+
 ---
 
 ## 11. HEVC Hardware Decoding Artifacts / Ghosting in mpv or FFmpeg

@@ -28,6 +28,9 @@ target_link_libraries(test_va_api PRIVATE bc250_drv_video ${Vulkan_LIBRARIES} ${
 add_executable(test_va_config test_va_config.c)
 target_link_libraries(test_va_config PRIVATE bc250_drv_video Threads::Threads)
 
+add_executable(test_va_vpp test_va_vpp.c)
+target_link_libraries(test_va_vpp PRIVATE bc250_drv_video)
+
 add_executable(test_dmabuf_sync test_dmabuf_sync.c)
 target_link_libraries(test_dmabuf_sync PRIVATE bc250_drv_video ${Vulkan_LIBRARIES})
 
@@ -113,6 +116,8 @@ add_test(NAME BitstreamTest COMMAND test_bitstream)
 add_test(NAME CavlcUnitTest COMMAND test_cavlc)
 add_test(NAME VaApiDriverTest COMMAND test_va_api WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 add_test(NAME VaConfigTest COMMAND test_va_config)
+add_test(NAME VaVppTest COMMAND test_va_vpp WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+set_tests_properties(VaVppTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 add_test(NAME DmabufSyncTest COMMAND test_dmabuf_sync WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 set_tests_properties(DmabufSyncTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 add_test(NAME SyncSurfaceTimeoutTest COMMAND test_sync_timeout WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -128,6 +133,8 @@ add_test(NAME HevcTransformUnitTest COMMAND test_hevc_transform)
 add_test(NAME HevcMcUnitTest COMMAND test_hevc_mc)
 add_test(NAME RateControlFallbackTest COMMAND test_rate_control_fallback)
 add_test(NAME TelemetryStatsTest COMMAND test_telemetry)
+add_test(NAME FFmpegStatusTest COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_ffmpeg_status.sh)
+add_test(NAME BootRedirectTest COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_boot_redirect.sh)
 
 # The libx264 backend, when the driver was built with it.
 if(X264_FOUND)
@@ -138,7 +145,7 @@ if(X264_FOUND)
 endif()
 
 # The libx265 backend, when the driver was built with it.
-if(X265_FOUND)
+if(BC250_WITH_X265 AND X265_FOUND)
     add_executable(test_x265 test_x265.c)
     target_include_directories(test_x265 PRIVATE ../src ${X265_INCLUDE_DIRS})
     target_link_libraries(test_x265 PRIVATE bc250_drv_video ${CMAKE_DL_LIBS} ${Vulkan_LIBRARIES} ${LIBVA_LIBRARIES} ${DRM_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT} m)

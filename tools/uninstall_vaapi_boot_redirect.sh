@@ -28,26 +28,10 @@ systemctl stop "$UNIT" 2>/dev/null
 systemctl disable "$UNIT" 2>/dev/null
 systemctl unmask "$UNIT" 2>/dev/null
 
+source "$(dirname "${BASH_SOURCE[0]}")/bc250-vaapi-redirect-apply.sh" || exit 1
+bc250_restore_redirect "$TARGET" || exit 1
 rm -f "$UNIT_DST" "$APPLY_DST"
 systemctl daemon-reload
-
-# Put the system's own driver back. On ostree a plain reboot would restore
-# /usr anyway, but doing it explicitly means the machine is in a clean state
-# right now rather than one reboot from now.
-if [ -L "$TARGET" ] && readlink "$TARGET" | grep -q bc250_drv_video; then
-    if [ ! -w "$(dirname "$TARGET")" ] && command -v rpm-ostree >/dev/null 2>&1; then
-        timeout 30 rpm-ostree usroverlay || true
-    fi
-    STOCK=$(ls /usr/lib64/dri/../libgallium*.so 2>/dev/null | head -1)
-    if [ -n "$STOCK" ]; then
-        ln -sfn "../$(basename "$STOCK")" "$TARGET" && \
-            echo "Restored $TARGET -> ../$(basename "$STOCK")"
-    else
-        rm -f "$TARGET"
-        echo "Removed the bc250 symlink at $TARGET (no stock libgallium found"
-        echo "to point back at; a reboot restores /usr on an ostree system)."
-    fi
-fi
 
 echo
 echo "Removed. The bc250 driver itself was NOT deleted - only the boot-time"

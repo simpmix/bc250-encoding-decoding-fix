@@ -283,15 +283,16 @@ endif()
 # Note: encoder_x265.c uses runtime dlopen()/dlsym() probing so bc250_drv_video.so
 # carries ZERO hard-coded DT_NEEDED SONAME dependencies on libx265.
 option(BC250_WITH_X265 "Encode HEVC through libx265" ON)
+# The native HEVC encoder calls these wrappers even when x265 is disabled.
+# Without BC250_HAVE_X265 this source provides the no-library stubs.
+target_sources(bc250_drv_video PRIVATE src/encoder_x265.c)
 if(BC250_WITH_X265)
     pkg_check_modules(X265 x265)
     if(X265_FOUND)
-        target_sources(bc250_drv_video PRIVATE src/encoder_x265.c)
         target_include_directories(bc250_drv_video PRIVATE ${X265_INCLUDE_DIRS})
         target_compile_definitions(bc250_drv_video PRIVATE BC250_HAVE_X265)
         message(STATUS "libx265 ${X265_VERSION} found: HEVC encodes through x265 (runtime dlopen)")
     else()
-        target_sources(bc250_drv_video PRIVATE src/encoder_x265.c)
         message(WARNING "libx265 not found: HEVC falls back to the compute encoder")
     endif()
 endif()
