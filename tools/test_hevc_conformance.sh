@@ -90,9 +90,17 @@ for z in "$ZIPS"/*.zip; do
         noref=$((noref + 1)); continue
     fi
 
-    if ! "$BIN" "$stream" "$T/ours.yuv" > "$T/log" 2>&1 || [ ! -s "$T/ours.yuv" ]; then
+    # hevcps also returns 1 for gaps in its simple 0..N POC diagnostic.
+    # Random access streams can have those gaps. In that case still require
+    # every slice and compare the complete display-order output below.
+    rc=0
+    "$BIN" "$stream" "$T/ours.yuv" > "$T/log" 2>&1 || rc=$?
+    if [[ $rc == 1 ]] && grep -Eq ', 0 refused, [1-9][0-9]* groups with broken poc, [0-9]+ walked, 0 skipped, 0 lost$' "$T/log"; then
+        rc=0
+    fi
+    if [[ $rc != 0 || ! -s "$T/ours.yuv" ]]; then
         why=$(grep -oE '\^ .*' "$T/log" | sed 's/^\^ //' | sort -u | head -1)
-        [ -n "$why" ] || why="nothing came out"
+        [ -n "$why" ] || why="no output or decoder error (exit $rc)"
         printf '  %-34s REFUSED: %s\n' "$name" "$why"
         echo "$why" >> "$T/reasons"
         refused=$((refused + 1)); continue

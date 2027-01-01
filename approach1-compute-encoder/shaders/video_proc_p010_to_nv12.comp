@@ -2,7 +2,8 @@
 // P010 to NV12. Use a separate shader name to avoid loading the old
 // unconditional tone mapper with an incompatible push constant layout.
 #version 450
-layout(local_size_x = 16, local_size_y = 16) in;
+// Eight 2x2 blocks per axis cover the same 16x16 tile as the scalers.
+layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, r16)  uniform readonly  image2D srcY;
 layout(set = 0, binding = 1, rg16) uniform readonly  image2D srcUV;
