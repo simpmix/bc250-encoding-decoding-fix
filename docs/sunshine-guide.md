@@ -63,30 +63,22 @@ Open the Sunshine Web Configuration (`https://localhost:47990`) and set:
 
 ## Dynamic Governor Tuning
 
-The driver monitors Vulkan encode compute latency in real-time. When intense 3D scenes cause GPU contention, it shifts gears automatically:
+The H.264 compute and hybrid backends use GPU latency to select full GPU motion estimation (tier 0), fast GPU search (tier 1), or CPU SIMD search (tier 2). Tier 3 is an emergency P-skip for live clients that allow failover. FFmpeg disables automatic tier 3. The GPU-only backend disables automatic tier changes. These controls do not tune x264 or HEVC.
 
-```
-+------------------------------------------------------------------------------------------------+
-|  Tier 0: GPU Full ME   (< 14 ms in Sunshine / < 8 ms default) - Full diamond search on 40 CUs  |
-|  Tier 1: GPU Fast ME   (>= 14 ms Sunshine / >= 8 ms default)  - Scaled search radius on GPU    |
-|  Tier 2: CPU SIMD ME   (Optional) - Opt-in via BC250_ENABLE_CPU_ME=1                          |
-|  Tier 3: Failover P-Skip (> 45 ms Sunshine / > 15.5 ms default) - Emergency bypass trip-wire   |
-+------------------------------------------------------------------------------------------------+
-```
+A frame that uses CPU motion vectors can miss its deadline even when GPU latency is low. After such a miss the governor keeps CPU search out of the next 12 decisions, then allows a retry if GPU pressure persists. IDR pictures do not advance that count. The emergency GPU trip-wire remains active for eligible clients.
 
-> [!NOTE]
-> **Sunshine Zero-Stutter Auto-Tuning (`v0.4.3`+)**: When Sunshine launches the encoder, the driver automatically auto-tunes the Tier 3 failover trip-wire from 15.5ms to **45.0ms** and grants 2 CPU worker threads for parallel slice entropy coding. This completely eliminates the `0.5 / 32 / 22 ms` frame latency oscillation caused by false-positive failover trips during complex frame encoding.
+Set `BC250_PERF_STATS=1` to compare `wall_ms` and `cpu_me_ms` in each H.264 compute frame log. Wall time starts at submission and ends after bitstream generation. It includes any delay between submit and finish in a pipelined client. CPU ME time covers mapping, staging and motion search when those vectors were used. The latter also appears in `last_cpu_latency_ms` for this backend. Tier counters represent decisions for subsequent frames. The GPU latency fields still measure GPU work separately.
 
 ### Environment Variable Reference
 
 | Variable | Values | Default | Purpose |
 | :--- | :--- | :--- | :--- |
-| `BC250_GOVERNOR_ENABLE` | `1` / `0` | `1` (Enabled) | Enable or disable dynamic CPU/GPU load balancing. |
-| `BC250_GOVERNOR_TIER1_MS` | Float (`ms`) | `14.0` (Sunshine) / `8.0` | GPU latency threshold to transition into Tier 1 Fast ME. |
-| `BC250_GOVERNOR_TIER2_MS` | Float (`ms`) | `22.0` (Sunshine) / `12.0` | GPU latency threshold to transition into Tier 2 CPU SIMD offload. |
-| `BC250_GOVERNOR_TIER3_MS` | Float (`ms`) | `45.0` (Sunshine) / `15.5` | Emergency trip-wire threshold to emit failover P-Skip frame. |
-| `BC250_ENABLE_CPU_ME` | `1` / `0` | `0` (Disabled) | Opt-in to Tier 2 CPU SIMD ME offload. Keep `0` (default) for smooth zero-stutter GPU ME. |
-| `BC250_GOVERNOR_HYSTERESIS` | `1` to `30` | `4` | Number of stable frames required to step down tier (fast recovery from scene changes). |
+| `BC250_GOVERNOR_ENABLE` | `1` / `0` | `1` in compute/hybrid | Enable automatic tier changes. |
+| `BC250_GOVERNOR_TIER1_MS` | Positive ms | 45% of frame period | Enter fast GPU motion search. |
+| `BC250_GOVERNOR_TIER2_MS` | Positive ms | 65% of frame period | Allow CPU offload when eligible. |
+| `BC250_GOVERNOR_TIER3_MS` | Positive ms | 92% of frame period | Emergency GPU latency threshold. |
+| `BC250_ENABLE_CPU_ME` | `1` / `0` | `1` in compute/hybrid | Use `0` to keep motion estimation on the GPU. Takes precedence over `BC250_TIER2_ENABLE`. |
+| `BC250_GOVERNOR_HYSTERESIS` | Positive frame count | 8 in Sunshine, 4 for FFmpeg, 12 with CPU ME disabled | Stable decisions before stepping down. An explicit setting overrides these defaults. |
 | `BC250_GOVERNOR_STATS` | `1` or `N` | `0` (Disabled) | Print live telemetry stats every `N` frames to `stderr` (1 = every 60 frames). |
 | `BC250_CPU_CORES` | `6,7` or `c1,c2` | Unpinned | Pin encoder worker threads to specific CPU cores. |
 | `BC250_MAX_CPU_THREADS` | `1` to `8` | `2` (Sunshine) / `1` | Cap maximum OpenMP worker threads for slice entropy coding (protects host game headroom). |

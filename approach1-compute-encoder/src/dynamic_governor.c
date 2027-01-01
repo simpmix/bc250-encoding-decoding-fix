@@ -46,7 +46,7 @@ static bool gov_parse_env_double(const char *name, double min_val, double *out)
 extern char *program_invocation_short_name;
 #endif
 
-void dynamic_governor_init(dynamic_governor_t *gov)
+static void governor_init(dynamic_governor_t *gov, bool compute)
 {
     if (!gov) return;
     memset(gov, 0, sizeof(*gov));
@@ -63,7 +63,7 @@ void dynamic_governor_init(dynamic_governor_t *gov)
     gov->min_dwell_frames = 0;
     gov->frames_in_tier = 0;
     gov->current_tier = GOV_TIER_0_GPU_FULL;
-    /* ⚠️ Only for a live stream. Every tier trades the picture for time:
+    /* Outside explicit compute mode, default to live streams. Every tier trades the picture for time:
      * tier 1 searches motion less carefully, tier 3 drops the frame and
      * repeats the last one. That is the right trade when a client is
      * waiting for the frame, and the wrong one when a file is being
@@ -72,9 +72,9 @@ void dynamic_governor_init(dynamic_governor_t *gov)
      * encoder spent 16.3 ms of GPU per frame, tripped tier 3 on every
      * one, and so repeated every second frame: 24 dB where 37 was there to
      * be had. BC250_GOVERNOR_ENABLE=1 turns it on for anyone. */
-    gov->enabled = false;
+    gov->enabled = compute;
     gov->forced_tier = -1;
-    gov->cpu_offload_enabled = false;
+    gov->cpu_offload_enabled = compute;
     gov->allow_failover = true;
 
 #if defined(__linux__)
@@ -154,6 +154,9 @@ void dynamic_governor_init(dynamic_governor_t *gov)
         gov->cpu_offload_enabled = false;
     }
 
+    /* When both searches run on the GPU, wait for a longer quiet period
+     * before restoring full ME. An explicit hysteresis always wins. */
+    if (compute && !gov->cpu_offload_enabled) gov->step_down_hysteresis = 12;
     long parsed = 0;
     if (gov_parse_env_long("BC250_GOVERNOR_HYSTERESIS", 1, 1000000, &parsed)) {
         gov->step_down_hysteresis = (uint32_t)parsed;
@@ -180,6 +183,16 @@ void dynamic_governor_init(dynamic_governor_t *gov)
             gov->stats_log_interval = (int)parsed;
         }
     }
+}
+
+void dynamic_governor_init(dynamic_governor_t *gov)
+{
+    governor_init(gov, false);
+}
+
+void dynamic_governor_init_compute(dynamic_governor_t *gov)
+{
+    governor_init(gov, true);
 }
 
 void dynamic_governor_set_deadline_ms(dynamic_governor_t *gov, double deadline_ms)
@@ -221,6 +234,12 @@ uint32_t dynamic_governor_get_dropped_frames_prevented(const dynamic_governor_t 
 }
 
 governor_tier_t dynamic_governor_update(dynamic_governor_t *gov, double gpu_latency_ms)
+{
+    return dynamic_governor_update_frame(gov, gpu_latency_ms, 0.0, 0.0);
+}
+
+governor_tier_t dynamic_governor_update_frame(dynamic_governor_t *gov, double gpu_latency_ms,
+                                               double cpu_me_ms, double frame_ms)
 {
     if (!gov) return GOV_TIER_0_GPU_FULL;
 
@@ -268,6 +287,23 @@ governor_tier_t dynamic_governor_update(dynamic_governor_t *gov, double gpu_late
         if (predicted > metric) metric = predicted;
     }
 
+    /* A slow CPU search is invisible to GPU timestamps. If a frame
+     * that actually used CPU ME missed its budget, try the fast GPU path
+     * for 12 decisions (200 ms at 60 fps) before probing CPU ME again.
+     * Preserve emergency failover and keep GPU statistics GPU-only. */
+    if (cpu_me_ms > 0.0 && isfinite(cpu_me_ms) && isfinite(frame_ms) &&
+        frame_ms > gov->frame_deadline_ms && gov->frame_deadline_ms > 0.0)
+        gov->cpu_retry_frames = 12;
+    const bool can_offload = gov->cpu_offload_enabled && !gov->cpu_retry_frames;
+    if (gov->cpu_retry_frames) {
+        gov->cpu_retry_frames--;
+        if (gov->current_tier == GOV_TIER_2_CPU_OFFLOAD) {
+            gov->current_tier = GOV_TIER_1_GPU_FAST;
+            gov->frames_in_tier = 1;
+            gov->stable_frames_count = 0;
+        }
+    }
+
     /* Emergency spike trip-wire: single frame over threshold triggers failover.
      * Deliberately NOT subject to the dwell gate below: dropping a frame
      * removes work rather than moving it elsewhere, so it cannot make a
@@ -277,7 +313,7 @@ governor_tier_t dynamic_governor_update(dynamic_governor_t *gov, double gpu_late
         if (gov->allow_failover) {
             gov->current_tier = GOV_TIER_3_FAILOVER;
         } else {
-            gov->current_tier = gov->cpu_offload_enabled ? GOV_TIER_2_CPU_OFFLOAD : GOV_TIER_1_GPU_FAST;
+            gov->current_tier = can_offload ? GOV_TIER_2_CPU_OFFLOAD : GOV_TIER_1_GPU_FAST;
         }
         gov->dropped_frames_prevented++;
         gov->stable_frames_count = 0;
@@ -302,7 +338,7 @@ governor_tier_t dynamic_governor_update(dynamic_governor_t *gov, double gpu_late
         gov->frames_in_tier = 1;
     } else if (metric >= gov->tier2_threshold_ms) {
         /* If CPU offload is enabled, transition to Tier 2; otherwise clamp to Tier 1 GPU Fast ME */
-        governor_tier_t target_tier = gov->cpu_offload_enabled ? GOV_TIER_2_CPU_OFFLOAD : GOV_TIER_1_GPU_FAST;
+        governor_tier_t target_tier = can_offload ? GOV_TIER_2_CPU_OFFLOAD : GOV_TIER_1_GPU_FAST;
         /* The dwell gate, and it only ever gates the expensive tier: crossing
          * into the CPU offload requires the intermediate tier (Tier 1 GPU Fast ME)
          * to have been held for min_dwell_frames, so a frame that lands the EMA over the
@@ -389,6 +425,7 @@ void dynamic_governor_reset(dynamic_governor_t *gov)
     gov->dropped_frames_prevented = 0;
     gov->deadline_misses = 0;
     gov->peak_latency_ms = 0.0;
+    gov->cpu_retry_frames = 0;
     gov->current_tier = (gov->forced_tier >= 0) ? (governor_tier_t)gov->forced_tier : GOV_TIER_0_GPU_FULL;
 }
 
