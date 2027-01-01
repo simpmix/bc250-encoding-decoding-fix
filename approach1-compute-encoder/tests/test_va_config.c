@@ -139,6 +139,17 @@ int main(void)
         if (settings[i]) assert(setenv("BC250_EXPERIMENTAL_PROFILES", settings[i], 1) == 0);
         check_unsupported(&ctx, VAProfileAV1Profile0, VAEntrypointVLD,
                           VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
+#ifdef BC250_HAVE_JPEG
+        if (settings[i] && !strcmp(settings[i], "1")) {
+            check_supported(&ctx, VAProfileJPEGBaseline, VAEntrypointVLD);
+            check_unsupported(&ctx, VAProfileJPEGBaseline, VAEntrypointEncPicture,
+                              VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
+        } else
+#endif
+        {
+            check_unsupported(&ctx, VAProfileJPEGBaseline, VAEntrypointVLD,
+                              VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
+        }
 #ifdef BC250_HAVE_VPX
         if (settings[i] && !strcmp(settings[i], "1")) {
             check_supported(&ctx, VAProfileVP8Version0_3, VAEntrypointVLD);

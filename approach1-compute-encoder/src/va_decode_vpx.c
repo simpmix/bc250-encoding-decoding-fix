@@ -20,7 +20,7 @@ struct bc250_vpx {
     bool have_picture, have_slice;
 };
 
-struct bc250_vpx *bc250_vpx_create(VAProfile profile)
+static void *vpx_create(VAProfile profile)
 {
     struct bc250_vpx *v = calloc(1, sizeof(*v));
     if (!v) return NULL;
@@ -34,8 +34,9 @@ struct bc250_vpx *bc250_vpx_create(VAProfile profile)
     return v;
 }
 
-void bc250_vpx_destroy(struct bc250_vpx *v)
+static void vpx_destroy(void *state)
 {
+    struct bc250_vpx *v = state;
     if (!v) return;
     vpx_codec_destroy(&v->codec);
     free(v->uv);
@@ -43,8 +44,9 @@ void bc250_vpx_destroy(struct bc250_vpx *v)
     free(v);
 }
 
-void bc250_vpx_reset(struct bc250_vpx *v)
+static void vpx_reset(void *state)
 {
+    struct bc250_vpx *v = state;
     v->have_picture = v->have_slice = false;
     v->bytes = 0;
 }
@@ -60,8 +62,9 @@ static bool reserve(uint8_t **ptr, size_t *capacity, size_t bytes)
 }
 
 /* Copy during RenderPicture. A client may immediately release its buffers. */
-VAStatus bc250_vpx_render(struct bc250_vpx *v, const bc250_buffer *b)
+static VAStatus vpx_render(void *state, const bc250_buffer *b)
 {
+    struct bc250_vpx *v = state;
     if (!b->data || b->num_elements != 1) return VA_STATUS_ERROR_INVALID_BUFFER;
     switch (b->type) {
     case VAPictureParameterBufferType:
@@ -123,8 +126,9 @@ VAStatus bc250_vpx_render(struct bc250_vpx *v, const bc250_buffer *b)
     return VA_STATUS_SUCCESS;
 }
 
-VAStatus bc250_vpx_decode(struct bc250_vpx *v, gpu_context_t *gpu, bc250_surface *dst)
+static VAStatus vpx_decode(void *state, gpu_context_t *gpu, bc250_surface *dst)
 {
+    struct bc250_vpx *v = state;
     if (!v->have_picture || !v->have_slice || !v->bytes)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
     const unsigned w = v->width, h = v->height;
@@ -192,3 +196,7 @@ VAStatus bc250_vpx_decode(struct bc250_vpx *v, gpu_context_t *gpu, bc250_surface
     dst->image.current_layout = VK_IMAGE_LAYOUT_GENERAL;
     return VA_STATUS_SUCCESS;
 }
+
+const struct bc250_decoder_ops bc250_vpx_decoder = {
+    vpx_create, vpx_destroy, vpx_reset, vpx_render, vpx_decode
+};

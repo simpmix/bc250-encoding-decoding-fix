@@ -27,6 +27,9 @@ target_link_libraries(test_va_api PRIVATE bc250_drv_video ${Vulkan_LIBRARIES} ${
 
 add_executable(test_va_config test_va_config.c)
 target_link_libraries(test_va_config PRIVATE bc250_drv_video Threads::Threads)
+if(BC250_WITH_JPEG)
+    target_compile_definitions(test_va_config PRIVATE BC250_HAVE_JPEG)
+endif()
 if(BC250_WITH_VPX)
     target_compile_definitions(test_va_config PRIVATE BC250_HAVE_VPX)
 endif()

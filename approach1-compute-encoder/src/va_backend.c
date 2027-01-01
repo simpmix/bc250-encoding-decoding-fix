@@ -77,9 +77,10 @@ typedef struct {
     VAProfile profile;
     VAEntrypoint entries[2];
     int count;
+    const struct bc250_decoder_ops *decoder;
 } codec_capability;
 
-#define VIDEO_PAIR(p) { p, { VAEntrypointEncSlice, VAEntrypointVLD }, 2 }
+#define VIDEO_PAIR(p) { p, { VAEntrypointEncSlice, VAEntrypointVLD }, 2, NULL }
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 static const codec_capability codecs[] = {
@@ -90,22 +91,25 @@ static const codec_capability codecs[] = {
     VIDEO_PAIR(VAProfileHEVCMain),
     VIDEO_PAIR(VAProfileHEVCMain10),
 #ifdef BC250_HAVE_VPX
-    { VAProfileVP8Version0_3, { VAEntrypointVLD }, 1 },
-    { VAProfileVP9Profile0, { VAEntrypointVLD }, 1 },
+    { VAProfileVP8Version0_3, { VAEntrypointVLD }, 1, &bc250_vpx_decoder },
+    { VAProfileVP9Profile0, { VAEntrypointVLD }, 1, &bc250_vpx_decoder },
 #endif
-    { VAProfileNone, { VAEntrypointVideoProc }, 1 },
+#ifdef BC250_HAVE_JPEG
+    { VAProfileJPEGBaseline, { VAEntrypointVLD }, 1, &bc250_jpeg_decoder },
+#endif
+    { VAProfileNone, { VAEntrypointVideoProc }, 1, NULL },
 };
 #undef VIDEO_PAIR
 #pragma GCC diagnostic pop
 #define CODEC_COUNT (sizeof(codecs) / sizeof(codecs[0]))
 _Static_assert(CODEC_COUNT <= MAX_PROFILES, "profile table exceeds VA capacity");
 
-static bool codec_enabled(VADriverContextP ctx, VAProfile profile)
+static bool codec_enabled(VADriverContextP ctx, const codec_capability *codec)
 {
-    if (profile == VAProfileVP9Profile0 || profile == VAProfileVP8Version0_3)
+    if (codec->decoder)
         return bc250_env_long("BC250_EXPERIMENTAL_PROFILES", 0, 1, 0) == 1;
     bc250_driver_data *data = get_driver_data(ctx);
-    if (profile == VAProfileNone && data && data->gpu.device)
+    if (codec->profile == VAProfileNone && data && data->gpu.device)
         return data->gpu.vpp_pipeline != VK_NULL_HANDLE;
     return true;
 }
@@ -115,7 +119,7 @@ VAStatus bc250_QueryConfigProfiles(VADriverContextP ctx, VAProfile *profiles, in
     if (!ctx || !count) return VA_STATUS_ERROR_INVALID_PARAMETER;
     *count = 0;
     for (size_t i = 0; i < CODEC_COUNT; i++) {
-        if (!codec_enabled(ctx, codecs[i].profile)) continue;
+        if (!codec_enabled(ctx, &codecs[i])) continue;
         if (profiles) profiles[*count] = codecs[i].profile;
         ++*count;
     }
@@ -128,7 +132,7 @@ VAStatus bc250_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
     if (!ctx || !count) return VA_STATUS_ERROR_INVALID_PARAMETER;
     *count = 0;
     for (size_t i = 0; i < CODEC_COUNT; i++) {
-        if (codecs[i].profile != profile || !codec_enabled(ctx, profile)) continue;
+        if (codecs[i].profile != profile || !codec_enabled(ctx, &codecs[i])) continue;
         *count = codecs[i].count;
         if (entries) memcpy(entries, codecs[i].entries, *count * sizeof(*entries));
         return VA_STATUS_SUCCESS;
@@ -819,19 +823,15 @@ VAStatus bc250_CreateContext(VADriverContextP ctx, VAConfigID config_id, int pic
                            prof == VAProfileH264High) {
                     c->h264_dec = h264_decoder_create(&data->gpu, picture_width,
                                                       picture_height);
-#ifdef BC250_HAVE_VPX
-                } else if (prof == VAProfileVP9Profile0 || prof == VAProfileVP8Version0_3) {
-                    c->vpx = bc250_vpx_create(prof);
-#endif
                 } else {
-                    free(c->render_targets);
-                    memset(c, 0, sizeof(*c));
-                    DRIVER_UNLOCK(data);
-                    return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+                    for (size_t j = 0; j < CODEC_COUNT; ++j)
+                        if (codecs[j].profile == prof) c->decoder = codecs[j].decoder;
+                    if (c->decoder) c->decoder_state = c->decoder->create(prof);
                 }
             }
 
-            if (!c->vpp && !c->h264_enc && !c->hevc_enc && !c->h264_dec && !c->h265_dec && !c->vpx) {
+            if (!c->vpp && !c->h264_enc && !c->hevc_enc && !c->h264_dec &&
+                !c->h265_dec && !c->decoder_state) {
                 free(c->render_targets);
                 memset(c, 0, sizeof(*c));
                 DRIVER_UNLOCK(data);
@@ -887,10 +887,7 @@ VAStatus bc250_DestroyContext(VADriverContextP ctx, VAContextID context) {
         hevc_decoder_destroy(c->h265_dec);
         c->h265_dec = NULL;
     }
-#ifdef BC250_HAVE_VPX
-    bc250_vpx_destroy(c->vpx);
-    c->vpx = NULL;
-#endif
+    if (c->decoder) c->decoder->destroy(c->decoder_state);
     bc250_dec_free(c);
     bc250_hevc_dec_free(c);
     if (c->render_targets) {
@@ -1187,9 +1184,7 @@ VAStatus bc250_BeginPicture(VADriverContextP ctx, VAContextID context, VASurface
     c->hevc_state.has_pic = 0;
     c->hevc_state.has_slice = 0;
 
-#ifdef BC250_HAVE_VPX
-    if (c->vpx) bc250_vpx_reset(c->vpx);
-#endif
+    if (c->decoder) c->decoder->reset(c->decoder_state);
     if (c->h264_dec) bc250_dec_reset(c);
     if (c->h265_dec) bc250_hevc_dec_reset(c);
 
@@ -1233,20 +1228,18 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
         if (c->hevc_enc) c->hevc_state.rc_target_percentage = pct;
     }
 
-#ifdef BC250_HAVE_VPX
-    if (c->vpx) {
+    if (c->decoder) {
         VAStatus status = VA_STATUS_SUCCESS;
         for (int i = 0; i < num_buffers && status == VA_STATUS_SUCCESS; ++i) {
             VABufferID id = buffers[i];
             status = VALID_ID(id, MAX_BUFFERS) && data->buffers[id].allocated
-                   ? bc250_vpx_render(c->vpx, &data->buffers[id])
+                   ? c->decoder->render(c->decoder_state, &data->buffers[id])
                    : VA_STATUS_ERROR_INVALID_BUFFER;
         }
-        if (status != VA_STATUS_SUCCESS) bc250_vpx_reset(c->vpx);
+        if (status != VA_STATUS_SUCCESS) c->decoder->reset(c->decoder_state);
         DRIVER_UNLOCK(data);
         return status;
     }
-#endif
 
     /* A decode context takes a different set of buffers entirely, and
      * nothing below applies to it. The slices are only collected here; the
@@ -1770,14 +1763,12 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
         return bc250_hevc_dec_submit(data, c, job);
     }
 
-#ifdef BC250_HAVE_VPX
-    if (c->vpx) {
-        VAStatus status = bc250_vpx_decode(c->vpx, &data->gpu, surf);
-        bc250_vpx_reset(c->vpx);
+    if (c->decoder) {
+        VAStatus status = c->decoder->decode(c->decoder_state, &data->gpu, surf);
+        c->decoder->reset(c->decoder_state);
         DRIVER_UNLOCK(data);
         return status;
     }
-#endif
 
     if (c->h264_dec) {
         /* Same shape as the synchronous encode below: pin the surface, drop

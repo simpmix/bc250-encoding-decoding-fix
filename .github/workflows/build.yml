@@ -30,6 +30,7 @@ jobs:
           libvulkan-dev \
           libx264-dev \
           libx265-dev \
+          libturbojpeg0-dev \
           libvpx-dev \
           mesa-vulkan-drivers \
           glslang-tools \
@@ -78,13 +79,14 @@ jobs:
     - name: Compare synthetic decoder output with FFmpeg
       run: ./tools/test_decoder_pixels.sh approach1-compute-encoder/build
 
-    - name: Verify optional VP8/VP9 decoding separately from the release build
+    - name: Verify optional VP8/VP9 and MJPEG decoding separately from the release build
       run: |
         build="$RUNNER_TEMP/vpx"
-        cmake -S approach1-compute-encoder -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DBC250_WITH_VPX=ON
+        cmake -S approach1-compute-encoder -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DBC250_WITH_VPX=ON -DBC250_WITH_JPEG=ON
         cmake --build "$build" --parallel "$(nproc)" --target test_va_config test_va_profiles va_headless_display
         ctest --test-dir "$build" -R 'Va(Config|Profiles)Test' --output-on-failure
         ./tools/test_vaapi_vpx.sh "$build"
+        ./tools/test_vaapi_jpeg.sh "$build"
 
     - name: Smoke Check bc250_stats CLI
       run: |
