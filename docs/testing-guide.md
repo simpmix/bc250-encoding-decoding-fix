@@ -35,7 +35,7 @@ This script verifies:
 * VA-API entrypoints and profiles with `vainfo`.
 * Performs a 100-frame hardware encode test.
 
-## 3. Unit Test Suite (18 Test Suites)
+## 3. Unit Test Suite
 
 Run the internal CTest test suite covering bitstream writers, CABAC/CAVLC entropy, motion estimation kernels, dynamic governor, telemetry v3, VA-API entrypoints, partial slice compaction, timeout recovery, rate-control fallback controls, and runtime CPU backends:
 
@@ -46,7 +46,7 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 ```
 
-All 18 test suites pass cleanly headless:
+The standard cases run headless with software Vulkan. The x264 and x265 tests are built when their headers are available.
 1. `BitstreamTest`
 2. `CavlcUnitTest`
 3. `VaApiDriverTest`
@@ -65,6 +65,31 @@ All 18 test suites pass cleanly headless:
 16. `TelemetryStatsTest` (telemetry v3 ABI round-trip, rolling p95/p99/max latency & bitrate tracker, truncated-file SIGBUS guard, v2 backwards compatibility, and concurrent seqlock stress test)
 17. `X264BackendTest` (libx264 dynamic dlopen probing, profiles, rate control, preset selection, intra-refresh, and VUI colorimetry reopen)
 18. `X265BackendTest` (libx265 dynamic dlopen probing, thread-pool enforcement, strict CBR, ICQ/CRF, intra-refresh, VUI colorimetry, AVX2/SSE2 chroma de-interleaving bit-exactness, 10-bit P010, and dynamic bitrate reconfiguration)
+19. `VaConfigTest` (entrypoint, render-target format, and rate-control negotiation without Vulkan)
+20. `DmabufSyncTest` (synthetic pending fences from a second Vulkan device on NV12 and P010 surfaces, skipped when the relevant capabilities or a pending fence are unavailable)
+
+`./tools/test_decoder_pixels.sh approach1-compute-encoder/build` generates its own H.264 Baseline/High and HEVC Main/Main 10 streams. It compares normalized active samples both through the standalone decoders and through FFmpeg's VA-API path against the FFmpeg software decoder, including frame order. The test-only display frontend lets the VA-API driver run against software Vulkan without a DRM render node.
+
+Pass a render node as the second argument to run the same pixel comparison through the board's DRM display frontend with the locally built driver:
+
+```sh
+./tools/test_decoder_pixels.sh approach1-compute-encoder/build /dev/dri/renderD128
+```
+
+## BC-250 qualification
+
+Use a local build and a render node for PCI ID `1002:13fe`. The script uses process-local driver and shader paths and writes results in a new directory. It needs FFmpeg, FFprobe, Python 3, and an existing working Mesa Vulkan setup.
+
+```sh
+cmake -S approach1-compute-encoder -B approach1-compute-encoder/build \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DBUILD_GPU_CONTENTION=ON
+cmake --build approach1-compute-encoder/build --parallel
+./tools/qualify_bc250.sh approach1-compute-encoder/build /dev/dri/renderD128 bc250-qualification
+```
+
+The script requires explicit PASS markers for the same-driver DMA-BUF round-trip, foreign-layout NV12 and P010 GPU pixel copies, and the synthetic cross-context fence test for both formats. The fence fixture attaches a second Vulkan device's completion fence to the tested DMA-BUF. To qualify zero-copy with a real compositor or capture producer, separately exercise its exported descriptors, pending writes, consumer pixel correctness, and rejected-import retry through the producer's fallback. A same-driver round-trip or paced FFmpeg upload does not qualify that path.
+
+The streaming workload encodes paced 720p synthetic NV12/H.264 and P010/HEVC Main 10 with and without Vulkan contention. It records the selected encoder backend, realized load, rolling encoder p95 and p99 against the target frame period, and the shortfall between generated and strictly decoded frame counts. Percentiles cover the most recent 128 completed frames or fewer for a shorter run. Timing is diagnostic. The shortfall measures missing pictures in the resulting file. Sunshine capture, network, and display drops require their own end-to-end test. Use `BC250_QUALIFY_FPS`, `BC250_QUALIFY_SECONDS`, and `BC250_QUALIFY_DUTY` to change the defaults.
 
 ## 4. Official ITU JCT-VC HEVC Conformance Harness
 

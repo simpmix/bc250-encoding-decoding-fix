@@ -173,7 +173,8 @@ int main(int argc, char **argv) {
     }
     if (!phys) { phys = devices[0]; vkGetPhysicalDeviceProperties(devices[0], &props); }
     free(devices);
-    fprintf(stderr, "gpu_contention: using %s\n", props.deviceName);
+    fprintf(stderr, "gpu_contention: using %s (%04x:%04x)\n",
+            props.deviceName, props.vendorID, props.deviceID);
     double timestamp_period_ns = (double)props.limits.timestampPeriod;
 
     uint32_t qf_count = 0;

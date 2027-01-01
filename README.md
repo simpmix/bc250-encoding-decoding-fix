@@ -18,7 +18,7 @@ This project solves this by delivering:
 6. **4K Wavefront H.264 Decoding**: Wavefront processing scaled to full picture height with persistent scratch allocation and SSE2 vectorization, eliminating condition variable synchronization barriers.
 7. **Low-Latency Bitrate & Jitter Smoothing**: Adaptive rate control enhancements handling sudden network bandwidth drops without macroblocking or packet spikes.
 8. **Real-Time Observability & Atomic Telemetry**: Multi-user shared-memory telemetry (`/dev/shm/bc250_stats`, `/tmp/bc250_stats_<uid>`) with lockless C11 seqlock synchronization and interactive terminal stats viewer `bc250_stats`.
-9. **Bit-Exact VA-API Video Decoders (`VAEntrypointVLD`)**: Threaded H.264 and HEVC decoding running on the Zen 2 CPU, verified bit-exact against reference decoders across all 302 conformance tests.
+9. **Bit-Exact VA-API Video Decoders (`VAEntrypointVLD`)**: Threaded H.264 and HEVC decoding on the Zen 2 CPU. The standalone H.264 synthetic suite passes 67 of 67 cases against FFmpeg. The reported HEVC conformance result is 146 of 147 official vectors.
 10. **Low-Latency Game & VR Streaming**: Pre-tuned presets and passive thread policies for Sunshine / Moonlight (1080p60/1440p) and WiVRn wireless VR streaming (~36ms motion-to-photon latency, ~190 Mbps throughput).
 11. **Hardware Audio Clock Fix**: DKMS kernel module repairing the missing DisplayPort/HDMI audio clock.
 
@@ -49,8 +49,8 @@ Bit-exact conformance against official ITU JCT-VC test streams and reference dec
 
 | Codec | Resolution | Threads / Topology | Throughput (FPS) | Conformance Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **H.264** | 1080p (CRF 23) | 1 thread | **68.4 fps** | 100% Bit-Exact (90/90 pass) |
-| **H.264** | 1080p (CRF 23) | 8 threads (multi-slice) | **156.2 – 181.5 fps** | 100% Bit-Exact (90/90 pass) |
+| **H.264** | 1080p (CRF 23) | 1 thread | **68.4 fps** | 67 of 67 bit-exact (standalone synthetic suite) |
+| **H.264** | 1080p (CRF 23) | 8 threads (multi-slice) | **156.2 – 181.5 fps** | 67 of 67 bit-exact (standalone synthetic suite) |
 | **H.265 / HEVC** | 1080p | Multi-threaded (Wavefront + In-Flight) | **323+ fps** (3.3x speedup) | **146 of 147 Bit-Exact (99.3%)** |
 | **H.265 / HEVC** | 4K (2160p) | Multi-threaded (Wavefront + In-Flight) | **164+ fps** (5.8x speedup) | **146 of 147 Bit-Exact (99.3%)** |
 
@@ -66,9 +66,11 @@ Bit-exact conformance against official ITU JCT-VC test streams and reference dec
 | `VAProfileHEVCMain` | `VAEntrypointEncSlice` | Vulkan Compute ME + Host Slices | 4096x2160 (4K) |
 | `VAProfileHEVCMain10` | `VAEntrypointEncSlice` | Host Slices, 10-Bit (P010 in) | 4096x2160 (4K) |
 | `VAProfileH264*` | `VAEntrypointVLD` (Decode) | Multi-Threaded CPU Wavefront | 4096x2160 (4K) |
-| `VAProfileHEVCMain` | `VAEntrypointVLD` (Decode) | Multi-Threaded CPU Wavefront (WPP) | **16384x16384 (16K)** |
-| `VAProfileHEVCMain10` | `VAEntrypointVLD` (Decode) | 10-Bit CPU Wavefront (P010) | **16384x16384 (16K)** |
+| `VAProfileHEVCMain` | `VAEntrypointVLD` (Decode) | Multi-Threaded CPU Wavefront (WPP) | 16,384 per axis* |
+| `VAProfileHEVCMain10` | `VAEntrypointVLD` (Decode) | 10-Bit CPU Wavefront (P010) | 16,384 per axis* |
 | `VAProfileNone` | `VAEntrypointVideoProc` | Vulkan Compute Scaler & Cropping | 4096x2160 (4K) |
+
+\* HEVC decode also limits width × height to 35,651,584 luma samples per picture (HEVC Level 6.2).
 
 ## Quick Installation
 
@@ -199,6 +201,7 @@ To display real-time BC-250 encode latency, governor tiers, framerate, and bitra
    # Test standalone HEVC decoder:
    ./tools/test_hevc_conformance.sh
    ```
+   After building the driver and tests, run `./tools/test_decoder_pixels.sh approach1-compute-encoder/build` for hardware-free pixel comparisons with software Vulkan. CI compares all active samples in display order for H.264 Baseline and High, HEVC Main, and HEVC Main 10, using both the standalone decoders and the VA-API driver against FFmpeg's software decoder.
 5. Monitor live encoder telemetry & Governor v2 in real time:
    ```bash
    # Quick status check (ASCII header):
@@ -213,6 +216,8 @@ To display real-time BC-250 encode latency, governor tiers, framerate, and bitra
    # Streaming CSV capture (with header) for benchmarks & PR logs:
    ./tools/bc250_stats --csv --watch -i 0.5 > capture.csv
    ```
+
+For a repeatable on-board stream workload, see the [BC-250 qualification procedure](docs/testing-guide.md#bc-250-qualification).
 
 ## Building from Source
 

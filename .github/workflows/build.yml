@@ -74,6 +74,9 @@ jobs:
         # hiding on top of.
         ctest --test-dir approach1-compute-encoder/build --output-on-failure
 
+    - name: Compare synthetic decoder output with FFmpeg
+      run: ./tools/test_decoder_pixels.sh approach1-compute-encoder/build
+
     - name: Smoke Check bc250_stats CLI
       run: |
         ./approach1-compute-encoder/build/bc250_stats --help | grep -q -- "--csv"

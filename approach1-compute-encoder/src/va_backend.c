@@ -168,41 +168,52 @@ VAStatus bc250_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile, V
     return VA_STATUS_SUCCESS;
 }
 
+static VAStatus validate_config_entrypoint(VADriverContextP ctx, VAProfile profile,
+                                           VAEntrypoint entrypoint)
+{
+    VAEntrypoint entrypoints[MAX_ENTRYPOINTS];
+    int count = 0;
+    VAStatus status = bc250_QueryConfigEntrypoints(ctx, profile, entrypoints, &count);
+    if (status != VA_STATUS_SUCCESS)
+        return status;
+
+    for (int i = 0; i < count; i++) {
+        if (entrypoints[i] == entrypoint)
+            return VA_STATUS_SUCCESS;
+    }
+    return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+}
+
+static unsigned int config_rt_formats(VAProfile profile)
+{
+    if (profile == VAProfileHEVCMain10)
+        return VA_RT_FORMAT_YUV420_10;
+    if (profile == VAProfileNone)
+        return VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
+    return VA_RT_FORMAT_YUV420;
+}
+
+static unsigned int config_rate_controls(VAEntrypoint entrypoint)
+{
+    return entrypoint == VAEntrypointEncSlice
+        ? VA_RC_CBR | VA_RC_VBR | VA_RC_CQP | VA_RC_ICQ : 0;
+}
+
 VAStatus bc250_GetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint, VAConfigAttrib *attrib_list, int num_attribs) {
-    (void)ctx;
     if (!attrib_list) return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    VAStatus status = validate_config_entrypoint(ctx, profile, entrypoint);
+    if (status != VA_STATUS_SUCCESS)
+        return status;
 
     for (int i = 0; i < num_attribs; i++) {
         switch (attrib_list[i].type) {
             case VAConfigAttribRTFormat:
-                /* Main 10 takes ten-bit render targets and nothing else:
-                 * offering eight as well would let an application create
-                 * NV12 surfaces for a stream the decoder will write ten
-                 * bits into. */
-                if (profile == VAProfileHEVCMain10)
-                    attrib_list[i].value = VA_RT_FORMAT_YUV420_10;
-                else if (profile == VAProfileNone)
-                    /* Post-processing takes either, and keeps the depth:
-                     * it scales, it does not convert. */
-                    attrib_list[i].value = VA_RT_FORMAT_YUV420
-                                         | VA_RT_FORMAT_YUV420_10;
-                else
-                    attrib_list[i].value = VA_RT_FORMAT_YUV420;
+                attrib_list[i].value = config_rt_formats(profile);
                 break;
             case VAConfigAttribRateControl:
-                /* Meaningless for decoding, and saying so is better than
-                 * naming three modes a decode config can never use. */
-                if (entrypoint == VAEntrypointVLD) {
-                    attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
-                } else {
-                    /* Advertise CBR, VBR, CQP, and ICQ.
-                     * FFmpeg defaults to ICQ (Intelligent Constant Quality) when no
-                     * bitrate is specified, matching Intel iGPU behavior (~4 Mbps H.264 /
-                     * ~2.2 Mbps HEVC on 1080p) and preventing multi-gigabyte file blowups from
-                     * unconstrained CQP defaults. Explicit CQP remains available when
-                     * requested via -rc_mode CQP or -qp. */
-                    attrib_list[i].value = VA_RC_CBR | VA_RC_VBR | VA_RC_CQP | VA_RC_ICQ;
-                }
+                attrib_list[i].value = entrypoint == VAEntrypointEncSlice
+                    ? config_rate_controls(entrypoint) : VA_ATTRIB_NOT_SUPPORTED;
                 break;
             case VAConfigAttribEncPackedHeaders:
                 /* Advertise VA_ENC_PACKED_HEADER_SEQUENCE so container muxers (e.g. FFmpeg MP4/MKV)
@@ -274,8 +285,9 @@ VAStatus bc250_GetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEn
 }
 
 VAStatus bc250_CreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint, VAConfigAttrib *attrib_list, int num_attribs, VAConfigID *config_id) {
+    if (!ctx || !config_id) return VA_STATUS_ERROR_INVALID_PARAMETER;
     bc250_driver_data *data = get_driver_data(ctx);
-    if (!data || !config_id) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (!data) return VA_STATUS_ERROR_INVALID_PARAMETER;
 
     /* data->configs[i].attribs is a fixed-size array (see bc250_config in
      * va_backend.h). Without this check a caller-supplied num_attribs larger
@@ -283,6 +295,21 @@ VAStatus bc250_CreateConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoin
      * corrupt adjacent bc250_config fields / neighboring array entries. */
     if (num_attribs < 0 || (size_t)num_attribs > (sizeof(((bc250_config *)0)->attribs) / sizeof(VAConfigAttrib))) {
         return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    }
+    if (num_attribs > 0 && !attrib_list) return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    VAStatus status = validate_config_entrypoint(ctx, profile, entrypoint);
+    if (status != VA_STATUS_SUCCESS)
+        return status;
+
+    for (int i = 0; i < num_attribs; i++) {
+        unsigned int value = attrib_list[i].value;
+        if (attrib_list[i].type == VAConfigAttribRTFormat &&
+            (!value || (value & ~config_rt_formats(profile))))
+            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+        if (attrib_list[i].type == VAConfigAttribRateControl &&
+            (!value || (value & (value - 1)) || (value & ~config_rate_controls(entrypoint))))
+            return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
     }
 
     DRIVER_LOCK(data);
@@ -504,10 +531,13 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
      * Hardware zero-copy DMA-BUF importation is experimental and guarded behind
      * BC250_ENABLE_DMABUF_IMPORT=1. */
     const char *dmabuf_optin = getenv("BC250_ENABLE_DMABUF_IMPORT");
-    if (ext_bufs && ext_bufs->buffers && ext_bufs->num_buffers >= num_surfaces &&
+    /* PRIME_2 uses VADRMPRIMESurfaceDescriptor. The importer below accepts
+     * only the legacy PRIME descriptor layout. */
+    if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME &&
+        dmabuf_optin && strcmp(dmabuf_optin, "1") == 0 &&
+        ext_bufs && ext_bufs->buffers && ext_bufs->num_buffers >= num_surfaces &&
         width > 0 && height > 0 &&
-        width <= BC250_MAX_WIDTH && height <= BC250_MAX_HEIGHT &&
-        dmabuf_optin && strcmp(dmabuf_optin, "1") == 0) {
+        width <= BC250_MAX_WIDTH && height <= BC250_MAX_HEIGHT) {
         bc250_driver_data *data = get_driver_data(ctx);
         if (!data) return VA_STATUS_ERROR_INVALID_CONTEXT;
         DRIVER_LOCK(data);
