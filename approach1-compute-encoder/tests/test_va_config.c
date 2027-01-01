@@ -141,12 +141,15 @@ int main(void)
                           VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
 #ifdef BC250_HAVE_VPX
         if (settings[i] && !strcmp(settings[i], "1")) {
+            check_supported(&ctx, VAProfileVP8Version0_3, VAEntrypointVLD);
             check_supported(&ctx, VAProfileVP9Profile0, VAEntrypointVLD);
             check_unsupported(&ctx, VAProfileVP9Profile0, VAEntrypointEncSlice,
                               VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
             continue;
         }
 #endif
+        check_unsupported(&ctx, VAProfileVP8Version0_3, VAEntrypointVLD,
+                          VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
         check_unsupported(&ctx, VAProfileVP9Profile0, VAEntrypointVLD,
                           VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
     }
