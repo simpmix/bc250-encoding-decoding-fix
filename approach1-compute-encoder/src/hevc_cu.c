@@ -759,9 +759,6 @@ static void reconstruct_tb(hevcd_t *d, int c_idx, int x, int y,
     /* 8.6.2: with the bypass the coefficients are the residual already.
      * Everything below this point - the scaling, the two transform stages,
      * the rounding - exists to undo a quantisation that never happened. */
-    /* ⚠️ Luma and chroma carry their own depth. They are equal in every
-     * profile we accept, and reading the wrong one would be invisible
-     * until the day they are not. */
     const int bd = c_idx ? d->sps->bit_depth_chroma : d->sps->bit_depth_luma;
 
     if (d->cu.transquant_bypass) {

@@ -4,6 +4,7 @@ set -euo pipefail
 
 usage() {
     printf 'Usage: %s BUILD_DIR /dev/dri/renderDNNN NEW_RESULTS_DIR\n' "${0##*/}"
+    printf 'Use BC250_QUALIFY_MODE=concurrent for simultaneous H.264 and HEVC only.\n'
     printf 'Optional environment: BC250_QUALIFY_FPS (60), BC250_QUALIFY_SECONDS (12), BC250_QUALIFY_DUTY (65).\n'
 }
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -14,6 +15,8 @@ if [[ $# != 3 ]]; then usage >&2; exit 2; fi
 build=$(realpath -e -- "$1")
 device=$(realpath -e -- "$2")
 out=$(realpath -m -- "$3")
+mode=${BC250_QUALIFY_MODE:-standard}
+[[ $mode == standard || $mode == concurrent ]] || die 'Mode must be standard or concurrent.'
 fps=${BC250_QUALIFY_FPS:-60}
 seconds=${BC250_QUALIFY_SECONDS:-12}
 duty=${BC250_QUALIFY_DUTY:-65}
@@ -46,8 +49,11 @@ done
 source "$(dirname -- "${BASH_SOURCE[0]}")/ffmpeg_compat.sh"
 ffmpeg_set_passthrough
 
-for item in bc250_drv_video.so bc250_stats gpu_contention gpu_contention.comp.spv \
-            tests/test_va_api tests/test_dmabuf_sync; do
+required=(bc250_drv_video.so bc250_stats)
+if [[ $mode == standard ]]; then
+    required+=(gpu_contention gpu_contention.comp.spv tests/test_va_api tests/test_dmabuf_sync)
+fi
+for item in "${required[@]}"; do
     [[ -f "$build/$item" ]] || die "Missing $item in $build. Build with BUILD_TESTS and BUILD_GPU_CONTENTION enabled."
 done
 
@@ -55,9 +61,10 @@ umask 077
 mkdir -- "$out" || die 'Use a new results directory.'
 encode_pid=''
 load_pid=''
+parallel_pid=''
 cleanup() {
     local pid
-    for pid in "$encode_pid" "$load_pid"; do
+    for pid in "$encode_pid" "$load_pid" "$parallel_pid"; do
         if [[ -n $pid ]]; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
@@ -72,6 +79,7 @@ export LIBVA_DRIVER_NAME=bc250 LIBVA_DRIVERS_PATH="$build" BC250_SHADER_DIR="$bu
 export BC250_NO_EXPORT=0
 unset BC250_ENABLE_DMABUF_IMPORT BC250_DUMP_BITSTREAM BC250_DUMP_INPUT_FRAMES
 {
+    printf 'mode=%s\n' "$mode"
     printf 'render_node=%s\npci_slot=%s\nkernel=%s\nwidth=1280\nheight=720\nfps=%s\nframes=%s\nduty_target_pct=%s\n' \
         "$device" "$pci" "$(uname -r)" "$fps" "$frames" "$duty"
     printf 'ffmpeg_frame_timing=%s\n' "${ffmpeg_passthrough[*]}"
@@ -100,14 +108,6 @@ check_dmabuf() {
         fi
     done
 }
-check_dmabuf test_va_api "$out/dmabuf-layout.log" \
-    '[PASS] DMA-BUF export/re-import zero-copy pixel round-trip verified' \
-    '[PASS] DMA-BUF explicit foreign UV-offset layout and GPU read verified' \
-    '[PASS] DMA-BUF explicit foreign UV-offset P010 layout and GPU read verified' || failed=1
-check_dmabuf test_dmabuf_sync "$out/dmabuf-fence.log" \
-    '[PASS] NV12 pending synthetic DMA-BUF fence' \
-    '[PASS] P010 pending synthetic DMA-BUF fence' || failed=1
-
 run_encode() {
     local name=$1 codec=$2 format=$3 profile=$4 pixel_format=$5 extension=$6 load=$7
     local base="$out/$name-$load" active_pid
@@ -133,6 +133,9 @@ run_encode() {
         fi
     fi
 
+    if [[ $load == concurrent ]]; then
+        cut -d' ' -f1 /proc/uptime > "$base.interval" || return 1
+    fi
     BC250_STATS_PATH="$base.stats" BC250_H264_BACKEND=compute BC250_HEVC_BACKEND=compute \
         timeout --foreground --kill-after=5s "$((seconds * 8 + 30))s" \
         bash -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' _ "$base.pid" \
@@ -143,6 +146,9 @@ run_encode() {
     encode_pid=$!
     local encode_status=0
     wait "$encode_pid" || encode_status=$?
+    if [[ $load == concurrent ]]; then
+        cut -d' ' -f1 /proc/uptime >> "$base.interval" || return 1
+    fi
     encode_pid=''
     if [[ -n $load_pid ]]; then
         if ! kill -0 "$load_pid" 2>/dev/null; then
@@ -209,6 +215,46 @@ if decoded != frames:
     raise SystemExit(1)
 PY
 }
+
+if [[ $mode == concurrent ]]; then
+    (
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        run_encode h264-nv12 h264 nv12 high yuv420p h264 concurrent
+    ) &
+    parallel_pid=$!
+    run_encode hevc-p010 hevc p010le main10 yuv420p10le hevc concurrent || failed=1
+    wait "$parallel_pid" || failed=1
+    parallel_pid=''
+    if [[ $failed == 0 ]]; then
+        python3 - "$out" "$seconds" <<'PYTHON'
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[1])
+starts, ends = [], []
+for name in ("h264-nv12", "hevc-p010"):
+    start, end = map(float, (out / f"{name}-concurrent.interval").read_text().split())
+    starts.append(start)
+    ends.append(end)
+overlap = min(ends) - max(starts)
+print(f"Concurrent FFmpeg process overlap: {overlap:.2f} s")
+if overlap < int(sys.argv[2]) / 2:
+    raise SystemExit("The two encoders did not overlap for half the requested duration")
+PYTHON
+    fi
+    printf 'BC-250 concurrent logs: %s\n' "$out"
+    exit "$failed"
+fi
+
+check_dmabuf test_va_api "$out/dmabuf-layout.log" \
+    '[PASS] DMA-BUF export/re-import zero-copy pixel round-trip verified' \
+    '[PASS] DMA-BUF explicit foreign UV-offset layout and GPU read verified' \
+    '[PASS] DMA-BUF explicit foreign UV-offset P010 layout and GPU read verified' || failed=1
+check_dmabuf test_dmabuf_sync "$out/dmabuf-fence.log" \
+    '[PASS] NV12 pending synthetic DMA-BUF fence' \
+    '[PASS] P010 pending synthetic DMA-BUF fence' || failed=1
 
 for load in idle contended; do
     run_encode h264-nv12 h264 nv12 high yuv420p h264 "$load" || failed=1

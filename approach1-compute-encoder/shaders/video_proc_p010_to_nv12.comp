@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// P010 to NV12. Use a separate shader name to avoid loading the old
+// unconditional tone mapper with an incompatible push constant layout.
+#version 450
+// Eight 2x2 blocks per axis cover the same 16x16 tile as the scalers.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, r16)  uniform readonly  image2D srcY;
+layout(set = 0, binding = 1, rg16) uniform readonly  image2D srcUV;
+layout(set = 0, binding = 2, r8)   uniform writeonly image2D dstY;
+layout(set = 0, binding = 3, rg8)  uniform writeonly image2D dstUV;
+
+layout(push_constant) uniform PushConstants {
+    ivec4 src;    /* x, y, width, height in luma samples */
+    ivec4 dst;    /* destination coordinates and size */
+    ivec2 limit;  /* destination boundaries */
+    int flags;
+    int peak_nits;
+} pc;
+
+float fetch_y(vec2 p)
+{
+    vec2 lo = vec2(pc.src.xy);
+    vec2 hi = vec2(pc.src.xy + pc.src.zw) - vec2(1.0);
+    p = clamp(p, lo, hi);
+
+    ivec2 a = ivec2(floor(p));
+    ivec2 b = min(a + ivec2(1), ivec2(hi));
+    vec2 f = p - vec2(a);
+
+    float p00 = imageLoad(srcY, ivec2(a.x, a.y)).r;
+    float p10 = imageLoad(srcY, ivec2(b.x, a.y)).r;
+    float p01 = imageLoad(srcY, ivec2(a.x, b.y)).r;
+    float p11 = imageLoad(srcY, ivec2(b.x, b.y)).r;
+    return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+}
+
+vec2 fetch_uv(vec2 p)
+{
+    vec2 lo = vec2(pc.src.xy >> 1);
+    vec2 hi = vec2((pc.src.xy + pc.src.zw) >> 1) - vec2(1.0);
+    p = clamp(p, lo, hi);
+
+    ivec2 a = ivec2(floor(p));
+    ivec2 b = min(a + ivec2(1), ivec2(hi));
+    vec2 f = p - vec2(a);
+
+    vec2 p00 = imageLoad(srcUV, ivec2(a.x, a.y)).rg;
+    vec2 p10 = imageLoad(srcUV, ivec2(b.x, a.y)).rg;
+    vec2 p01 = imageLoad(srcUV, ivec2(a.x, b.y)).rg;
+    vec2 p11 = imageLoad(srcUV, ivec2(b.x, b.y)).rg;
+    return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+}
+
+// Input and output operate in digital code values. Sampling an R16_UNORM
+// plane yields (code << 6) / 65535, even when the input is limited range.
+vec3 hdr_to_sdr(vec3 yuv)
+{
+    vec3 pq = clamp(vec3(yuv.x + 1.4746*yuv.z,
+                         yuv.x - 0.164553*yuv.y - 0.571353*yuv.z,
+                         yuv.x + 1.8814*yuv.y), 0.0, 1.0);
+    // SMPTE ST 2084 inverse transfer, then linear BT.2020 to BT.709.
+    vec3 p = pow(pq, vec3(32.0 / 2523.0));
+    vec3 nits = 10000.0 * pow(max(p - 3424.0/4096.0, 0.0) /
+                              (2413.0/128.0 - 2392.0/128.0*p), vec3(16384.0/2610.0));
+    vec3 rgb = mat3(1.660491, -0.124550, -0.018151,
+                   -0.587641,  1.132900, -0.100579,
+                   -0.072850, -0.008349,  1.118730) * nits / 100.0;
+    // Extended Reinhard on luminance. The configured peak maps to SDR white.
+    const vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+    float lum = max(dot(rgb, weights), 0.0);
+    float peak = float(pc.peak_nits) / 100.0;
+    rgb = clamp(rgb * (1.0 + lum / (peak * peak)) / (1.0 + lum), 0.0, 1.0);
+    rgb = mix(4.5*rgb, 1.099*pow(rgb, vec3(0.45)) - 0.099, greaterThanEqual(rgb, vec3(0.018)));
+    float y = dot(rgb, weights);
+    return vec3(y, (rgb.b-y) / 1.8556, (rgb.r-y) / 1.5748);
+}
+
+float threshold(ivec2 pos)
+{
+    if ((pc.flags & 8) == 0) return 0.5;
+    const float bayer[4] = float[](0.125, 0.625, 0.875, 0.375);
+    return bayer[(pos.x & 1) + 2*(pos.y & 1)];
+}
+
+void main()
+{
+    // One invocation writes a complete 2x2 block and its shared UV pair.
+    ivec2 rel = ivec2(gl_GlobalInvocationID.xy) * 2;
+    if (any(greaterThanEqual(rel, pc.dst.zw))) return;
+    ivec2 dst = pc.dst.xy + rel;
+    if (any(greaterThanEqual(dst + 1, pc.limit))) return;
+
+    vec2 ratio = vec2(pc.src.zw) / vec2(pc.dst.zw);
+    ivec2 taps = clamp(ivec2(ratio), ivec2(1), ivec2(8));
+    vec2 step_size = ratio / vec2(taps);
+    float count = float(taps.x*taps.y);
+    bool full_in = (pc.flags & 2) != 0;
+    bool full_out = (pc.flags & 4) != 0;
+    vec2 uv = vec2(0);
+    for (int j = 0; j < taps.y; j++)
+    for (int i = 0; i < taps.x; i++) {
+        vec2 pos = vec2(pc.src.xy >> 1) + vec2(rel >> 1)*ratio
+                 + (vec2(i, j) + 0.5)*step_size - 0.5;
+        uv += fetch_uv(pos);
+    }
+    uv = (uv * (65535.0/64.0) / count - 512.0) / (full_in ? 1023.0 : 896.0);
+    vec2 chroma = vec2(0);
+    for (int k = 0; k < 4; k++) {
+        ivec2 delta = ivec2(k & 1, k >> 1);
+        vec2 origin = vec2(pc.src.xy) + vec2(rel + delta)*ratio - 0.5;
+        float y = 0.0;
+        for (int j = 0; j < taps.y; j++)
+        for (int i = 0; i < taps.x; i++)
+            y += fetch_y(origin + (vec2(i, j) + 0.5)*step_size);
+        y *= (65535.0/64.0) / count;
+        vec3 c = vec3(full_in ? y/1023.0 : (y-64.0)/876.0, uv);
+        if ((pc.flags & 1) != 0) c = hdr_to_sdr(c);
+        chroma += c.yz;
+        float code = full_out ? 255.0*c.x : 16.0 + 219.0*c.x;
+        imageStore(dstY, dst + delta, vec4(floor(code + threshold(dst + delta))/255.0));
+    }
+    vec2 code = 128.0 + (full_out ? 255.0 : 224.0)*chroma*0.25;
+    imageStore(dstUV, dst >> 1, vec4(floor(code + threshold(dst >> 1))/255.0, 0, 1));
+}

@@ -13,9 +13,10 @@
 #undef VERTICAL
 
 
-static inline int FUNC(clip_pixel)(int v)
+static inline int FUNC(clip_pixel)(int bd, int v)
 {
-    return v < 0 ? 0 : (v > PIXEL_MAX ? PIXEL_MAX : v);
+    const int max = (1 << bd) - 1;
+    return v < 0 ? 0 : (v > max ? max : v);
 }
 
 /* ----------------------------------------------- and the scalar twins */
@@ -269,7 +270,7 @@ static void FUNC(one_pred)(pixel *dst, int stride, int w, int h,
     for (int r = 0; r < h; r++)
         for (int c = 0; c < w; c++)
             dst[r * stride + c] = (pixel)
-                FUNC(clip_pixel)((a[r * stride_a + c] + add) >> sh);
+                FUNC(clip_pixel)(bd, (a[r * stride_a + c] + add) >> sh);
 }
 
 static void FUNC(two_pred)(pixel *dst, int stride, int w, int h,
@@ -289,7 +290,7 @@ static void FUNC(two_pred)(pixel *dst, int stride, int w, int h,
     const int sh = 15 - bd, add = 1 << (14 - bd);
     for (int r = 0; r < h; r++)
         for (int c = 0; c < w; c++)
-            dst[r * stride + c] = (pixel)FUNC(clip_pixel)(
+            dst[r * stride + c] = (pixel)FUNC(clip_pixel)(bd,
                 (a[r * stride_p + c] + b[r * stride_p + c] + add) >> sh);
 }
 
@@ -333,7 +334,7 @@ static void FUNC(one_weighted)(pixel *dst, int stride, int w, int h,
     for (int r = 0; r < h; r++)
         for (int c = 0; c < w; c++) {
             const int v = a[r * stride_a + c];
-            dst[r * stride + c] = (pixel)FUNC(clip_pixel)(
+            dst[r * stride + c] = (pixel)FUNC(clip_pixel)(bd,
                 log2wd >= 1 ? (((v * weight + (1 << (log2wd - 1))) >> log2wd) + o)
                             : (v * weight + o));
         }
@@ -353,7 +354,7 @@ static void FUNC(two_weighted)(pixel *dst, int stride, int w, int h,
 #endif
     for (int r = 0; r < h; r++)
         for (int c = 0; c < w; c++)
-            dst[r * stride + c] = (pixel)FUNC(clip_pixel)(
+            dst[r * stride + c] = (pixel)FUNC(clip_pixel)(bd,
                 (a[r * stride_p + c] * pa + b[r * stride_p + c] * pb
                  + ((sa + sb + 1) << log2wd)) >> (log2wd + 1));
 }
@@ -394,9 +395,6 @@ static void FUNC(predict_inter)(hevcd_t *d, int x0, int y0,
     }
 
     for (int plane = 0; plane < 3; plane++) {
-        /* ⚠️ Luma and chroma carry their own depth. Equal in every profile
-         * we accept, and reading the wrong one would be invisible until
-         * the day they are not. */
         const int bd = plane ? sps->bit_depth_chroma : sps->bit_depth_luma;
         const int giu = plane ? 1 : 0;
         const int pw = w >> giu, ph = h >> giu;

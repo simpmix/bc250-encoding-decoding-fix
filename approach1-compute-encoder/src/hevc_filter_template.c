@@ -148,7 +148,7 @@ static void FUNC(filter_luma)(pixel *base, int forward, int giu,
  * is filtered where the boundary strength is two and nowhere else, which
  * in an intra picture means every edge. */
 static void FUNC(filter_chroma)(pixel *base, int forward, int giu, int tc,
-                         bool keep_p, bool keep_q)
+                         bool keep_p, bool keep_q, int bd)
 {
 #if BIT_DEPTH == 8 && (defined(__x86_64__) || defined(_M_X64))
     if (sao_vector()) {
@@ -163,8 +163,8 @@ static void FUNC(filter_chroma)(pixel *base, int forward, int giu, int tc,
         pixel *q1 = base + i * giu + forward;
         const int delta = FUNC(clip)(((((int)*q0 - *p0) * 4) + *p1 - *q1 + 4) >> 3,
                                    -tc, tc);
-        if (!keep_p) *p0 = (pixel)FUNC(clip_pixel)(*p0 + delta);
-        if (!keep_q) *q0 = (pixel)FUNC(clip_pixel)(*q0 - delta);
+        if (!keep_p) *p0 = (pixel)FUNC(clip)(*p0 + delta, 0, (1 << bd) - 1);
+        if (!keep_q) *q0 = (pixel)FUNC(clip)(*q0 - delta, 0, (1 << bd) - 1);
     }
 }
 
@@ -386,7 +386,7 @@ void FUNC(one_direction)(hevcd_t *d, bool vertical, int y0, int y1)
                     FUNC(filter_chroma)((pixel *)d->plane[c]
                                  + (size_t)(sy / 2) * d->stride[c]
                                  + sx / 2, forward_c, giu_c, tc,
-                                 keep_p, keep_q);
+                                 keep_p, keep_q, d->sps->bit_depth_chroma);
                 }
             }
         }
@@ -538,7 +538,7 @@ static void FUNC(sao_block)(hevcd_t *d, int c, int rx, int ry,
             for (int y = y0; y < y1; y++) {
                 pixel *p = plane + (size_t)y * stride;
                 for (int x = x0; x < x1; x++)
-                    p[x] = (pixel)FUNC(clip_pixel)(p[x] + band[p[x] >> (bd - 5)]);
+                    p[x] = (pixel)FUNC(clip)(p[x] + band[p[x] >> (bd - 5)], 0, (1 << bd) - 1);
             }
             return;
         }
@@ -549,7 +549,7 @@ static void FUNC(sao_block)(hevcd_t *d, int c, int rx, int ry,
                 /* Thirty-two bands over the whole range, so the index
                  * is the sample shifted down by BitDepth - 5. */
                 const int k = ((*p >> (bd - 5)) - s->position[c]) & 31;
-                if (k < 4) *p = (pixel)FUNC(clip_pixel)(*p + s->off[c][k]);
+                if (k < 4) *p = (pixel)FUNC(clip)(*p + s->off[c][k], 0, (1 << bd) - 1);
             }
         return;
     }
@@ -625,7 +625,7 @@ static void FUNC(sao_block)(hevcd_t *d, int c, int rx, int ry,
                 continue;
             }
 #elif BIT_DEPTH == 10
-            if (sao_vector()) {
+            if (bd == 10 && sao_vector()) {
                 sao_edge_row_10(out, cur, pa, pb, xe - xs, table);
                 continue;
             }
@@ -634,7 +634,7 @@ static void FUNC(sao_block)(hevcd_t *d, int c, int rx, int ry,
             for (int i = 0; i < xe - xs; i++) {
                 const int v = cur[i];
                 const int idx = 2 + FUNC(sign)(v - pa[i]) + FUNC(sign)(v - pb[i]);
-                out[i] = (pixel)FUNC(clip_pixel)(v + table[idx]);
+                out[i] = (pixel)FUNC(clip)(v + table[idx], 0, (1 << bd) - 1);
             }
         }
         return;
@@ -679,7 +679,7 @@ static void FUNC(sao_block)(hevcd_t *d, int c, int rx, int ry,
             if (idx <= 2) idx = (idx == 2) ? 0 : idx + 1;
             if (!idx) continue;
             plane[(size_t)y * stride + x] = (pixel)
-                FUNC(clip_pixel)(v + s->off[c][idx - 1]);
+                FUNC(clip)(v + s->off[c][idx - 1], 0, (1 << bd) - 1);
         }
 #undef B
 }

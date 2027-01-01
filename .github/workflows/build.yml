@@ -30,6 +30,8 @@ jobs:
           libvulkan-dev \
           libx264-dev \
           libx265-dev \
+          libturbojpeg0-dev \
+          libvpx-dev \
           mesa-vulkan-drivers \
           glslang-tools \
           vainfo \
@@ -46,19 +48,19 @@ jobs:
       run: |
         cmake --build approach1-compute-encoder/build --parallel $(nproc)
 
-    - name: Verify Zero DT_NEEDED on x264/x265 SONAMEs
+    - name: Verify release driver has no optional codec dependencies
       run: |
-        echo "Verifying bc250_drv_video.so has zero DT_NEEDED dependencies on x264/x265..."
+        echo "Verifying bc250_drv_video.so has zero DT_NEEDED dependencies on optional codec libraries..."
         SO_FILE="approach1-compute-encoder/build/bc250_drv_video.so"
         if [ ! -f "$SO_FILE" ]; then
           SO_FILE="approach1-compute-encoder/build/libbc250_drv_video.so"
         fi
         readelf -d "$SO_FILE" | grep NEEDED || true
-        if readelf -d "$SO_FILE" | grep NEEDED | grep -E "libx264|libx265"; then
-          echo "ERROR: Hard-coded DT_NEEDED dependencies on libx264/libx265 found in $SO_FILE!"
+        if readelf -d "$SO_FILE" | grep NEEDED | grep -E "libx264|libx265|libvpx|libturbojpeg"; then
+          echo "ERROR: Hard-coded DT_NEEDED dependencies on optional codec libraries found in $SO_FILE!"
           exit 1
         fi
-        echo "✓ Driver verified clean: zero hard-coded DT_NEEDED dependencies on x264/x265"
+        echo "✓ Driver verified clean: zero hard-coded DT_NEEDED dependencies on optional codec libraries"
 
     - name: Run Test Suite
       run: |
@@ -76,6 +78,15 @@ jobs:
 
     - name: Compare synthetic decoder output with FFmpeg
       run: ./tools/test_decoder_pixels.sh approach1-compute-encoder/build
+
+    - name: Verify optional VP8/VP9 and MJPEG decoding separately from the release build
+      run: |
+        build="$RUNNER_TEMP/vpx"
+        cmake -S approach1-compute-encoder -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DBC250_WITH_VPX=ON -DBC250_WITH_JPEG=ON
+        cmake --build "$build" --parallel "$(nproc)" --target test_va_config test_va_profiles va_headless_display
+        ctest --test-dir "$build" -R 'Va(Config|Profiles)Test' --output-on-failure
+        ./tools/test_vaapi_vpx.sh "$build"
+        ./tools/test_vaapi_jpeg.sh "$build"
 
     - name: Smoke Check bc250_stats CLI
       run: |

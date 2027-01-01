@@ -71,101 +71,73 @@ static bc250_driver_data* get_driver_data(VADriverContextP ctx) {
     return (bc250_driver_data*)ctx->pDriverData;
 }
 
-VAStatus bc250_QueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list, int *num_profiles) {
-    if (!ctx || !num_profiles) return VA_STATUS_ERROR_INVALID_PARAMETER;
+/* A profile is available only if we can construct the corresponding
+ * context. Keep the order stable for clients that select the first entry. */
+typedef struct {
+    VAProfile profile;
+    VAEntrypoint entries[2];
+    int count;
+    const struct bc250_decoder_ops *decoder;
+} codec_capability;
 
-    const int exp_profiles = getenv("BC250_EXPERIMENTAL_PROFILES") != NULL;
-    if (!profile_list) {
-        *num_profiles = exp_profiles ? 9 : 7;
-        return VA_STATUS_SUCCESS;
-    }
-
-    int i = 0;
-    profile_list[i++] = VAProfileH264ConstrainedBaseline;
-#if defined(__GNUC__) || defined(__clang__)
+#define VIDEO_PAIR(p) { p, { VAEntrypointEncSlice, VAEntrypointVLD }, 2, NULL }
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+static const codec_capability codecs[] = {
+    VIDEO_PAIR(VAProfileH264ConstrainedBaseline),
+    VIDEO_PAIR(VAProfileH264Baseline),
+    VIDEO_PAIR(VAProfileH264Main),
+    VIDEO_PAIR(VAProfileH264High),
+    VIDEO_PAIR(VAProfileHEVCMain),
+    VIDEO_PAIR(VAProfileHEVCMain10),
+#ifdef BC250_HAVE_VPX
+    { VAProfileVP8Version0_3, { VAEntrypointVLD }, 1, &bc250_vpx_decoder },
+    { VAProfileVP9Profile0, { VAEntrypointVLD }, 1, &bc250_vpx_decoder },
 #endif
-    profile_list[i++] = VAProfileH264Baseline;
-#if defined(__GNUC__) || defined(__clang__)
+#ifdef BC250_HAVE_JPEG
+    { VAProfileJPEGBaseline, { VAEntrypointVLD }, 1, &bc250_jpeg_decoder },
+#endif
+    { VAProfileNone, { VAEntrypointVideoProc }, 1, NULL },
+};
+#undef VIDEO_PAIR
 #pragma GCC diagnostic pop
-#endif
-    profile_list[i++] = VAProfileH264Main;
-    profile_list[i++] = VAProfileH264High;
-    profile_list[i++] = VAProfileHEVCMain;
-    /* Decoded, and encoded from P010 surfaces. */
-    profile_list[i++] = VAProfileHEVCMain10;
-    if (exp_profiles) {
-        /* Web browser decoding acceleration profiles (Chromium / Firefox / MPV) */
-        profile_list[i++] = VAProfileVP9Profile0;
-        profile_list[i++] = VAProfileAV1Profile0;
-    }
-    /* Post-processing hangs off no codec at all. */
-    profile_list[i++] = VAProfileNone;
+#define CODEC_COUNT (sizeof(codecs) / sizeof(codecs[0]))
+_Static_assert(CODEC_COUNT <= MAX_PROFILES, "profile table exceeds VA capacity");
 
-    *num_profiles = i;
+static bool codec_enabled(VADriverContextP ctx, const codec_capability *codec)
+{
+    if (codec->decoder)
+        return bc250_env_long("BC250_EXPERIMENTAL_PROFILES", 0, 1, 0) == 1;
+    bc250_driver_data *data = get_driver_data(ctx);
+    if (codec->profile == VAProfileNone && data && data->gpu.device)
+        return data->gpu.vpp_pipeline != VK_NULL_HANDLE;
+    return true;
+}
+
+VAStatus bc250_QueryConfigProfiles(VADriverContextP ctx, VAProfile *profiles, int *count)
+{
+    if (!ctx || !count) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    *count = 0;
+    for (size_t i = 0; i < CODEC_COUNT; i++) {
+        if (!codec_enabled(ctx, &codecs[i])) continue;
+        if (profiles) profiles[*count] = codecs[i].profile;
+        ++*count;
+    }
     return VA_STATUS_SUCCESS;
 }
 
-VAStatus bc250_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile, VAEntrypoint *entrypoint_list, int *num_entrypoints) {
-    if (!ctx || !num_entrypoints) return VA_STATUS_ERROR_INVALID_PARAMETER;
-
-    const int exp_profiles = getenv("BC250_EXPERIMENTAL_PROFILES") != NULL;
-
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-    int is_supported_profile = (profile == VAProfileH264ConstrainedBaseline ||
-                                profile == VAProfileH264Baseline ||
-                                profile == VAProfileH264Main ||
-                                profile == VAProfileH264High ||
-                                profile == VAProfileHEVCMain ||
-                                profile == VAProfileHEVCMain10 ||
-                                (exp_profiles && (profile == VAProfileVP9Profile0 || profile == VAProfileAV1Profile0)) ||
-                                profile == VAProfileNone);
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
-    if (!is_supported_profile) {
-        return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
-    }
-
-    /* H.264 and H.265 can be both encoded and decoded, Main 10 included:
-     * the HEVC encoder has a ten-bit path that reads P010 surfaces and
-     * writes a Main 10 stream. */
-    /* VAProfileNone is post-processing and nothing else. */
-    if (profile == VAProfileNone) {
-        if (!entrypoint_list) {
-            *num_entrypoints = 1;
-            return VA_STATUS_SUCCESS;
-        }
-        entrypoint_list[0] = VAEntrypointVideoProc;
-        *num_entrypoints = 1;
+VAStatus bc250_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
+                                      VAEntrypoint *entries, int *count)
+{
+    if (!ctx || !count) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    *count = 0;
+    for (size_t i = 0; i < CODEC_COUNT; i++) {
+        if (codecs[i].profile != profile || !codec_enabled(ctx, &codecs[i])) continue;
+        *count = codecs[i].count;
+        if (entries) memcpy(entries, codecs[i].entries, *count * sizeof(*entries));
         return VA_STATUS_SUCCESS;
     }
-
-    const int can_decode = (profile == VAProfileH264ConstrainedBaseline ||
-                            profile == VAProfileH264Baseline ||
-                            profile == VAProfileH264Main ||
-                            profile == VAProfileH264High ||
-                            profile == VAProfileHEVCMain ||
-                            profile == VAProfileHEVCMain10 ||
-                            (exp_profiles && (profile == VAProfileVP9Profile0 || profile == VAProfileAV1Profile0)));
-    const int can_encode = (profile != VAProfileNone &&
-                            (!exp_profiles || (profile != VAProfileVP9Profile0 && profile != VAProfileAV1Profile0)));
-    const int count = (can_decode ? 1 : 0) + (can_encode ? 1 : 0);
-
-    if (!entrypoint_list) {
-        *num_entrypoints = count;
-        return VA_STATUS_SUCCESS;
-    }
-
-    int n = 0;
-    if (can_encode) entrypoint_list[n++] = VAEntrypointEncSlice;
-    if (can_decode) entrypoint_list[n++] = VAEntrypointVLD;
-    *num_entrypoints = n;
-    return VA_STATUS_SUCCESS;
+    return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 }
 
 static VAStatus validate_config_entrypoint(VADriverContextP ctx, VAProfile profile,
@@ -207,6 +179,13 @@ VAStatus bc250_GetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEn
         return status;
 
     for (int i = 0; i < num_attribs; i++) {
+        if (entrypoint != VAEntrypointEncSlice &&
+            attrib_list[i].type != VAConfigAttribRTFormat &&
+            attrib_list[i].type != VAConfigAttribMaxPictureWidth &&
+            attrib_list[i].type != VAConfigAttribMaxPictureHeight) {
+            attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
+            continue;
+        }
         switch (attrib_list[i].type) {
             case VAConfigAttribRTFormat:
                 attrib_list[i].value = config_rt_formats(profile);
@@ -714,6 +693,11 @@ VAStatus bc250_CreateContext(VADriverContextP ctx, VAConfigID config_id, int pic
 
             if (num_render_targets > 0 && render_targets) {
                 c->render_targets = malloc(num_render_targets * sizeof(VASurfaceID));
+                if (!c->render_targets) {
+                    c->allocated = 0;
+                    DRIVER_UNLOCK(data);
+                    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+                }
                 memcpy(c->render_targets, render_targets, num_render_targets * sizeof(VASurfaceID));
             }
 
@@ -822,6 +806,7 @@ VAStatus bc250_CreateContext(VADriverContextP ctx, VAConfigID config_id, int pic
                  * out halfway through a frame gives the application an
                  * error it cannot do anything about. */
                 if (data->gpu.vpp_pipeline == VK_NULL_HANDLE) {
+                    free(c->render_targets);
                     memset(c, 0, sizeof(*c));
                     DRIVER_UNLOCK(data);
                     return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
@@ -839,12 +824,19 @@ VAStatus bc250_CreateContext(VADriverContextP ctx, VAConfigID config_id, int pic
                     c->h264_dec = h264_decoder_create(&data->gpu, picture_width,
                                                       picture_height);
                 } else {
-                    memset(c, 0, sizeof(*c));
-                    DRIVER_UNLOCK(data);
-                    return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+                    for (size_t j = 0; j < CODEC_COUNT; ++j)
+                        if (codecs[j].profile == prof) c->decoder = codecs[j].decoder;
+                    if (c->decoder) c->decoder_state = c->decoder->create(prof);
                 }
             }
 
+            if (!c->vpp && !c->h264_enc && !c->hevc_enc && !c->h264_dec &&
+                !c->h265_dec && !c->decoder_state) {
+                free(c->render_targets);
+                memset(c, 0, sizeof(*c));
+                DRIVER_UNLOCK(data);
+                return VA_STATUS_ERROR_ALLOCATION_FAILED;
+            }
             *context = i;
             DRIVER_UNLOCK(data);
             return VA_STATUS_SUCCESS;
@@ -895,6 +887,7 @@ VAStatus bc250_DestroyContext(VADriverContextP ctx, VAContextID context) {
         hevc_decoder_destroy(c->h265_dec);
         c->h265_dec = NULL;
     }
+    if (c->decoder) c->decoder->destroy(c->decoder_state);
     bc250_dec_free(c);
     bc250_hevc_dec_free(c);
     if (c->render_targets) {
@@ -1191,6 +1184,7 @@ VAStatus bc250_BeginPicture(VADriverContextP ctx, VAContextID context, VASurface
     c->hevc_state.has_pic = 0;
     c->hevc_state.has_slice = 0;
 
+    if (c->decoder) c->decoder->reset(c->decoder_state);
     if (c->h264_dec) bc250_dec_reset(c);
     if (c->h265_dec) bc250_hevc_dec_reset(c);
 
@@ -1232,6 +1226,19 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
         if (pct == 0 || pct > 100) pct = 100;
         if (c->h264_enc) c->h264_state.rc_target_percentage = pct;
         if (c->hevc_enc) c->hevc_state.rc_target_percentage = pct;
+    }
+
+    if (c->decoder) {
+        VAStatus status = VA_STATUS_SUCCESS;
+        for (int i = 0; i < num_buffers && status == VA_STATUS_SUCCESS; ++i) {
+            VABufferID id = buffers[i];
+            status = VALID_ID(id, MAX_BUFFERS) && data->buffers[id].allocated
+                   ? c->decoder->render(c->decoder_state, &data->buffers[id])
+                   : VA_STATUS_ERROR_INVALID_BUFFER;
+        }
+        if (status != VA_STATUS_SUCCESS) c->decoder->reset(c->decoder_state);
+        DRIVER_UNLOCK(data);
+        return status;
     }
 
     /* A decode context takes a different set of buffers entirely, and
@@ -1290,6 +1297,24 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                 return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
             }
 
+            /* P010 is a storage format. Require explicit BT.2020 NCL
+             * with PQ input and an SDR target before mapping HDR10. */
+            const VAProcColorProperties *in = &pp->input_color_properties;
+            const VAProcColorProperties *out = &pp->output_color_properties;
+            bool hdr10 = pp->surface_color_standard == VAProcColorStandardExplicit &&
+                         in->colour_primaries == 9 && in->matrix_coefficients == 9 &&
+                         in->transfer_characteristics == 16;
+            bool sdr = pp->output_color_standard == VAProcColorStandardBT709 ||
+                       pp->output_color_standard == VAProcColorStandardNone ||
+                       (pp->output_color_standard == VAProcColorStandardExplicit &&
+                        out->colour_primaries == 1 && out->matrix_coefficients == 1 &&
+                        out->transfer_characteristics == 1);
+            int flags = hdr10 && sdr ? GPU_VPP_HDR10 : 0;
+            if (in->color_range == VA_SOURCE_RANGE_FULL) flags |= GPU_VPP_INPUT_FULL;
+            if (out->color_range == VA_SOURCE_RANGE_FULL ||
+                (out->color_range == VA_SOURCE_RANGE_UNKNOWN && (flags & GPU_VPP_INPUT_FULL)))
+                flags |= GPU_VPP_OUTPUT_FULL;
+            c->vpp_state.color_flags = flags;
             c->vpp_state.source = pp->surface;
             c->vpp_state.has_source = 1;
 
@@ -1703,8 +1728,8 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             return VA_STATUS_ERROR_INVALID_PARAMETER;
         }
 
-        const int rc = gpu_compute_video_proc(&data->gpu, &from->image, sr,
-                                              &surf->image, dr);
+        const int rc = gpu_compute_video_proc_color(&data->gpu, &from->image, sr,
+                                                    &surf->image, dr, c->vpp_state.color_flags);
         if (rc == 0) {
             surf->gpu_work_pending = 1;
             surf->gpu_slot = gpu_compute_submitted_slot(&data->gpu);
@@ -1736,6 +1761,13 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
         surf->decode_status = VA_STATUS_SUCCESS;
         DRIVER_UNLOCK(data);
         return bc250_hevc_dec_submit(data, c, job);
+    }
+
+    if (c->decoder) {
+        VAStatus status = c->decoder->decode(c->decoder_state, &data->gpu, surf);
+        c->decoder->reset(c->decoder_state);
+        DRIVER_UNLOCK(data);
+        return status;
     }
 
     if (c->h264_dec) {
@@ -2481,7 +2513,9 @@ VAStatus bc250_QueryVideoProcPipelineCaps(VADriverContextP ctx, VAContextID cont
     /* The caller reads these through the pointers below, so they outlive
      * the call: static, like every other driver does it. */
     static uint32_t formats[] = { VA_FOURCC_NV12, VA_FOURCC_P010 };
-    static VAProcColorStandardType standards[] = { VAProcColorStandardNone };
+    static VAProcColorStandardType standards[] = {
+        VAProcColorStandardNone, VAProcColorStandardBT709, VAProcColorStandardExplicit
+    };
 
     memset(pipeline_caps, 0, sizeof(*pipeline_caps));
 
@@ -2493,10 +2527,10 @@ VAStatus bc250_QueryVideoProcPipelineCaps(VADriverContextP ctx, VAContextID cont
     pipeline_caps->num_forward_references = 0;
     pipeline_caps->num_backward_references = 0;
     pipeline_caps->input_color_standards = standards;
-    pipeline_caps->num_input_color_standards = 1;
+    pipeline_caps->num_input_color_standards = sizeof(standards) / sizeof(standards[0]);
     pipeline_caps->output_color_standards = standards;
-    pipeline_caps->num_output_color_standards = 1;
-    /* Scaling and cropping only. No rotation, no mirroring, no blending:
+    pipeline_caps->num_output_color_standards = pipeline_caps->num_input_color_standards;
+    /* Scaling, cropping and P010 to NV12. No rotation, mirroring or blending:
      * every one of those would be a shader that does not exist. */
     pipeline_caps->rotation_flags = 1u << VA_ROTATION_NONE;
     pipeline_caps->blend_flags = 0;

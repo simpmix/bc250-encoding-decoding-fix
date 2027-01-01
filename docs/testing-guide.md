@@ -93,7 +93,7 @@ The streaming workload encodes paced 720p synthetic NV12/H.264 and P010/HEVC Mai
 
 ## 4. Official ITU JCT-VC HEVC Conformance Harness
 
-The driver includes an automated test harness validating conformance against official ITU-T H.265 / ISO/IEC 23008-2 JCT-VC bitstreams (146 of 147 vectors passing bit-exact):
+The driver includes an automated test harness validating conformance against official ITU-T H.265 / ISO/IEC 23008-2 JCT-VC bitstreams.
 
 ### Hardware VA-API Driver Conformance (146 of 147 Bit-Exact)
 Tests the bitstream directly through the driver via `ffmpeg -hwaccel vaapi` against reference decoders on the BC-250 board:
@@ -101,13 +101,63 @@ Tests the bitstream directly through the driver via `ffmpeg -hwaccel vaapi` agai
 ./tools/test_vaapi_conformance.sh
 ```
 
-### Standalone Decoder Direct Path Conformance (146 of 147 Bit-Exact)
+### Standalone Decoder Direct Path Conformance (147 of 147 Bit-Exact)
 Tests the standalone HEVC decoder directly:
 ```bash
-./tools/test_hevc_conformance.sh
+bash tools/build_hevcps.sh /tmp/hevcps
+bash tools/test_hevc_conformance.sh "$HOME/jctvc" /tmp/hevcps
 ```
 
-*(Note: `TSUNEQBD_A_MAIN10` specifies differing bit depths for luma and chroma, which is unsupported by FFmpeg).*
+The standalone harness checks the size and published YUV digest of all eight pictures in `TSUNEQBD_A_MAIN10_Technicolor_2` (10-bit luma and 9-bit chroma). FFmpeg rejects this sequence before VA submission. The VA harness therefore reports one out-of-scope vector.
+
+### Optional VP8, VP9 and JPEG decoding
+
+Both options default to OFF. Install the development packages providing the `vpx` and `libturbojpeg` pkg-config modules for the selected options. An enabled option links that library into the driver. Keep the optional build separate from portable release builds.
+
+```bash
+build="$PWD/build-codecs"
+cmake -S approach1-compute-encoder -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_TESTS=ON -DBC250_WITH_VPX=ON -DBC250_WITH_JPEG=ON
+cmake --build "$build" -j2
+BC250_SHADER_DIR="$build" ctest --test-dir "$build" --output-on-failure
+./tools/test_vaapi_vpx.sh "$build" /dev/dri/renderD128
+./tools/test_vaapi_jpeg.sh "$build" /dev/dri/renderD128
+env LIBVA_DRIVER_NAME=bc250 LIBVA_DRIVERS_PATH="$build" BC250_SHADER_DIR="$build" \
+    BC250_EXPERIMENTAL_PROFILES=1 vainfo --display drm --device /dev/dri/renderD128
+```
+
+The test scripts set the environment for their own processes. Omit the render node for the headless VA frontend. They generate synthetic clips and require VA surfaces at download. The VP8 and VP9 tests compare every displayed sample against FFmpeg. The MJPEG test allows two levels of IDCT rounding and interleaves full-range chroma without a range conversion.
+
+- Set `BC250_EXPERIMENTAL_PROFILES=1` in the client before opening the display. Each option works independently. AV1 stays hidden.
+- These synchronous CPU decoders upload NV12 to Vulkan under the driver lock. They require even dimensions and a complete submission per frame. There is no zero-copy or hardware throughput guarantee.
+- VP8 and VP9 Profile 0 require sequential decode order in a single context. Recreate the context at a keyframe for a resolution change. Arbitrary external reference replacement and fragmented slices are outside this experiment.
+- JPEG Baseline supports a single interleaved 8-bit YCbCr 4:2:0 scan with tables supplied by the client. Progressive, RGB and 4:2:2 JPEG are outside this path.
+
+### P010 to NV12 color checks
+
+Reconfigure CMake after updating so the new `video_proc_p010_to_nv12.comp.spv` is built and installed with the driver. `VaColorTest` checks both planes, fractional levels on a Bayer pattern, range conversion, explicit HDR metadata and peak sensitivity. Same-format scaling and cropping use the existing shaders.
+
+For P010 → NV12 the default is SDR depth reduction. Full input range is preserved unless the output range requests a conversion. Unspecified input range defaults to limited. Set `BC250_VPP_DITHER=0` to disable ordered dithering. The HDR path requires `VAProcColorStandardExplicit` with BT.2020 primaries, PQ transfer and BT.2020 non-constant luminance matrix (9/16/9), plus a BT.709 or unspecified output standard. It applies ST 2084, linear gamut conversion, extended Reinhard and BT.709 transfer. `BC250_HDR_PEAK_NITS` sets the roll-off peak from 100 to 10000 nits, default 1000. HLG, dynamic metadata and display calibration are outside this test.
+
+### CPU codec measurements and AV1 interoperability
+
+```bash
+./tools/bench_codec_candidates.py --frames 120 --uhd > codec-baselines.jsonl
+./tools/test_av1_hybrid.sh "$build" /dev/dri/renderD128
+```
+
+The first command runs FFmpeg and ffprobe over testsrc2. It needs the selected codecs in FFmpeg. Use repeated `--codec` options to select a subset, e.g. `--codec av1 --codec vp9`. JSON lines include coded format, bytes, elapsed time, CPU seconds and throughput for each stage. Encoding includes source generation, both rates include process startup, and each codec uses different quality settings. These short runs measure throughput only. They cannot establish visual quality, sustained latency or frame deadlines.
+
+The second command exercises dav1d → CPU format conversion → VA upload → HEVC Main or Main 10 → VA decode → download → SVT-AV1. It checks strict decoding, pixel format and frame count at both depths. AV1 runs entirely in FFmpeg on the CPU. A VA decoder would still have to handle the [tile groups and parsed parameters submitted by FFmpeg](https://ffmpeg.org/doxygen/trunk/vaapi__av1_8c_source.html).
+
+### Two simultaneous streams
+
+```bash
+BC250_QUALIFY_MODE=concurrent BC250_QUALIFY_SECONDS=5 BC250_QUALIFY_FPS=30 \
+    ./tools/qualify_bc250.sh "$build" /dev/dri/renderD128 ./results-concurrent
+```
+
+Use a new results directory. Concurrent mode runs only paced 720p H.264 and HEVC Main 10 encodes. It uses a separate stats file per process, checks each PID and backend, requires overlapping process lifetimes and compares the decoded picture count to the requested count. Read each `*.summary.json` for rolling p95 and p99. Process overlap includes startup and drain. A complete file can still miss deadlines. The standard qualification mode retains the DMA-BUF and GPU contention checks.
 
 ## 5. Real-World Encoding Tests with FFmpeg
 

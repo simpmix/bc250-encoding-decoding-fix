@@ -134,7 +134,7 @@ typedef struct bc250_gpu_context {
     VkPipeline color_convert_pipeline;
     VkPipeline vpp_pipeline;      /* video_proc.comp, eight bit */
     VkPipeline vpp_pipeline10;    /* video_proc10.comp, ten bit */
-    VkPipeline vpp_pipeline_tonemap; /* video_proc_tonemap.comp, HDR10 to SDR */
+    VkPipeline vpp_pipeline_tonemap; /* video_proc_p010_to_nv12.comp */
     VkPipeline reconstruct_pipeline;
     VkPipeline intra_wavefront_pipeline;
 
@@ -452,15 +452,16 @@ int gpu_compute_upload_p010(gpu_context_t *ctx, gpu_image_t *image,
                             const uint16_t *uv_plane, int uv_pitch,
                             int width, int height);
 
-/* Scale and crop `src` into `dst`, both two-plane YUV 4:2:0 of the same
- * bit depth, bilinear. The rectangles are in LUMA samples; their origins
- * and sizes are rounded to even numbers on the way in, because an odd one
- * cannot be expressed in a 4:2:0 plane.
- *
- * This is the whole of VAEntrypointVideoProc in this driver: no filters,
- * no colour conversion. There is nothing to convert between, since every
- * surface it hands out is NV12 or P010.
- *
+/* NV12 and P010 share one chroma sample per 2x2 block. The shaders
+ * require complete blocks and cannot represent partially covered edges. */
+static inline bool gpu_vpp_rect_valid(const int r[4], int width, int height)
+{
+    return r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0 &&
+           !((r[0] | r[1] | r[2] | r[3]) & 1) &&
+           r[0] <= width - r[2] && r[1] <= height - r[3];
+}
+
+/* Scale and crop using even-aligned rectangles in luma samples.
  * Submits, waits, and returns 0 or -1. The work is a few hundred
  * microseconds and the descriptor set is shared, so it does not overlap
  * with itself.
@@ -468,6 +469,18 @@ int gpu_compute_upload_p010(gpu_context_t *ctx, gpu_image_t *image,
 int gpu_compute_video_proc(gpu_context_t *ctx,
                            gpu_image_t *src, const int src_rect[4],
                            gpu_image_t *dst, const int dst_rect[4]);
+
+/* Match video_proc_p010_to_nv12.comp. A zero transfer flag means
+ * reduce bit depth without applying a luminance curve. */
+enum {
+    GPU_VPP_HDR10 = 1,
+    GPU_VPP_INPUT_FULL = 2,
+    GPU_VPP_OUTPUT_FULL = 4,
+    GPU_VPP_DITHER = 8,
+};
+int gpu_compute_video_proc_color(gpu_context_t *ctx,
+                                  gpu_image_t *src, const int src_rect[4],
+                                  gpu_image_t *dst, const int dst_rect[4], int flags);
 
 void gpu_compute_copy_from_wc(void *dst, const void *src, size_t n);
 int gpu_compute_download_nv12(gpu_context_t *ctx, gpu_image_t *image, gpu_memory_t memory,

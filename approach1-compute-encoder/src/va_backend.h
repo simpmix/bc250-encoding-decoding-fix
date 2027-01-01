@@ -129,6 +129,7 @@ struct bc250_context {
         int has_source;
         int has_src_rect;
         int has_dst_rect;
+        int color_flags;
     } vpp_state;
 
     /* Encoders & Decoders */
@@ -136,6 +137,8 @@ struct bc250_context {
     hevc_encoder_t *hevc_enc;
     h264_decoder_t *h264_dec;
     hevc_decoder_t *h265_dec;
+    const struct bc250_decoder_ops *decoder;
+    void *decoder_state;
     /* The thread that decodes this context's H.265 pictures after
      * vaEndPicture has returned. NULL until the first one. */
     struct bc250_hevc_async *hevc_async;
@@ -292,6 +295,18 @@ VAStatus bc250_compact_slice_chunks(uint8_t *data, size_t *n_data,
                                     int *n_out);
 
 /* H.264 decoding, VAEntrypointVLD - va_decode.c */
+/* Optional synchronous decoders consume temporary VA buffers, then emit
+ * into the selected surface. Each context owns its decoder and references. */
+struct bc250_decoder_ops {
+    void *(*create)(VAProfile profile);
+    void (*destroy)(void *state);
+    void (*reset)(void *state);
+    VAStatus (*render)(void *state, const bc250_buffer *buffer);
+    VAStatus (*decode)(void *state, gpu_context_t *gpu, bc250_surface *dst);
+};
+extern const struct bc250_decoder_ops bc250_vpx_decoder;
+extern const struct bc250_decoder_ops bc250_jpeg_decoder;
+
 void bc250_dec_reset(bc250_context *c);
 void bc250_dec_free(bc250_context *c);
 VAStatus bc250_dec_render(bc250_context *c, bc250_buffer *b);

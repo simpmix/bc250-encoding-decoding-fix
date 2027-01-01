@@ -260,6 +260,22 @@ target_link_libraries(bc250_drv_video
     ${BC250_EXTRA_LIBS}
 )
 
+option(BC250_WITH_JPEG "Experimental baseline JPEG VA-API decoding via TurboJPEG" OFF)
+if(BC250_WITH_JPEG)
+    pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
+    target_sources(bc250_drv_video PRIVATE src/va_decode_jpeg.c)
+    target_compile_definitions(bc250_drv_video PRIVATE BC250_HAVE_JPEG)
+    target_link_libraries(bc250_drv_video PkgConfig::TURBOJPEG)
+endif()
+
+option(BC250_WITH_VPX "Experimental VP8/VP9 VA-API decoding via libvpx" OFF)
+if(BC250_WITH_VPX)
+    pkg_check_modules(VPX REQUIRED IMPORTED_TARGET vpx)
+    target_sources(bc250_drv_video PRIVATE src/va_decode_vpx.c)
+    target_compile_definitions(bc250_drv_video PRIVATE BC250_HAVE_VPX)
+    target_link_libraries(bc250_drv_video PkgConfig::VPX)
+endif()
+
 # H.264 through libx264 - see src/encoder_x264.h for why. Optional: without
 # it H.264 is encoded by the compute encoder, as before.
 # Note: encoder_x264.c uses runtime dlopen()/dlsym() probing so bc250_drv_video.so
