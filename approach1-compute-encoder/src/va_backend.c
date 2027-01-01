@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <math.h>
+#include <sys/stat.h>
 
 #if defined(__linux__)
 extern char *program_invocation_short_name;
@@ -363,6 +364,12 @@ VAStatus bc250_QueryConfigAttributes(VADriverContextP ctx, VAConfigID config_id,
     return VA_STATUS_SUCCESS;
 }
 
+static bool dmabuf_import_enabled(void)
+{
+    const char *value = getenv("BC250_ENABLE_DMABUF_IMPORT");
+    return value && !strcmp(value, "1");
+}
+
 VAStatus bc250_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config, VASurfaceAttrib *attrib_list, unsigned int *num_attribs) {
     if (!num_attribs) return VA_STATUS_ERROR_INVALID_PARAMETER;
 
@@ -404,6 +411,9 @@ VAStatus bc250_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config, V
     attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
     attrib_list[i].value.type = VAGenericValueTypeInteger;
     attrib_list[i].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA;
+    if (data && data->gpu.get_memory_fd_khr && dmabuf_import_enabled())
+        attrib_list[i].value.value.i |= VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME |
+                                        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
     i++;
 
     attrib_list[i].type = VASurfaceAttribMaxWidth;
@@ -501,10 +511,62 @@ VAStatus bc250_CreateSurfaces(VADriverContextP ctx, int width, int height, int f
     return VA_STATUS_SUCCESS;
 }
 
+/* Normalize the two layouts produced by ExportSurfaceHandle. Only one
+ * explicitly linear object can back both Vulkan plane images. Borrow the
+ * producer fd here. gpu_compute_import_dmabuf_image duplicates it. */
+static bool prime2_layout(const VADRMPRIMESurfaceDescriptor *d, unsigned format,
+                          unsigned width, unsigned height, uint32_t pixel_format,
+                          VASurfaceAttribExternalBuffers *out, uintptr_t *fd)
+{
+    const bool p010 = format == VA_RT_FORMAT_YUV420_10;
+    const uint32_t fourcc = p010 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+    if (!d || (!p010 && format != VA_RT_FORMAT_YUV420) ||
+        d->width != width || d->height != height || d->fourcc != fourcc ||
+        (pixel_format && pixel_format != fourcc) || d->num_objects != 1 ||
+        d->objects[0].fd < 0 || !d->objects[0].size ||
+        d->objects[0].drm_format_modifier != DRM_FORMAT_MOD_LINEAR)
+        return false;
+
+    const bool separate = d->num_layers == 2;
+    if (separate) {
+        if (d->layers[0].num_planes != 1 || d->layers[1].num_planes != 1 ||
+            d->layers[0].drm_format != (p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8) ||
+            d->layers[1].drm_format != (p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88))
+            return false;
+    } else if (d->num_layers != 1 || d->layers[0].num_planes != 2 ||
+               d->layers[0].drm_format != (p010 ? DRM_FORMAT_P010 : DRM_FORMAT_NV12)) {
+        return false;
+    }
+
+    const int uv_layer = separate ? 1 : 0;
+    const int uv_plane = separate ? 0 : 1;
+    if (d->layers[0].object_index[0] || d->layers[0].offset[0] ||
+        d->layers[uv_layer].object_index[uv_plane])
+        return false;
+
+    struct stat st;
+    if (fstat(d->objects[0].fd, &st) || st.st_size < 0 ||
+        (uint64_t)st.st_size < d->objects[0].size)
+        return false;
+
+    *fd = d->objects[0].fd;
+    *out = (VASurfaceAttribExternalBuffers){
+        .pixel_format = fourcc, .width = width, .height = height,
+        .data_size = d->objects[0].size, .num_planes = 2,
+        .pitches = { d->layers[0].pitch[0], d->layers[uv_layer].pitch[uv_plane] },
+        .offsets = { 0, d->layers[uv_layer].offset[uv_plane] },
+        .num_buffers = 1, .buffers = fd,
+    };
+    return true;
+}
+
 VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsigned int width, unsigned int height,
                               VASurfaceID *surfaces, unsigned int num_surfaces,
                               VASurfaceAttrib *attrib_list, unsigned int num_attribs) {
-    VASurfaceAttribExternalBuffers *ext_bufs = NULL;
+    const void *descriptor = NULL;
+    bool descriptor_is_pointer = false;
+    const unsigned requested_format = format;
+    uint32_t pixel_format = 0;
     int mem_type = 0;
 
     if (attrib_list && num_attribs > 0) {
@@ -512,9 +574,11 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
             if (attrib_list[i].type == VASurfaceAttribMemoryType) {
                 mem_type = attrib_list[i].value.value.i;
             } else if (attrib_list[i].type == VASurfaceAttribExternalBufferDescriptor) {
-                ext_bufs = (VASurfaceAttribExternalBuffers *)attrib_list[i].value.value.p;
+                descriptor_is_pointer = attrib_list[i].value.type == VAGenericValueTypePointer;
+                descriptor = attrib_list[i].value.value.p;
             } else if (attrib_list[i].type == VASurfaceAttribPixelFormat) {
                 uint32_t fourcc = (uint32_t)attrib_list[i].value.value.i;
+                pixel_format = fourcc;
                 if (fourcc == VA_FOURCC_P010) {
                     format = VA_RT_FORMAT_YUV420_10;
                 } else if (fourcc == VA_FOURCC_NV12 || fourcc == VA_FOURCC_YV12 || fourcc == VA_FOURCC_I420) {
@@ -530,11 +594,19 @@ VAStatus bc250_CreateSurfaces2(VADriverContextP ctx, unsigned int format, unsign
      * validated EGL blit path without solid green or black screens.
      * Hardware zero-copy DMA-BUF importation is experimental and guarded behind
      * BC250_ENABLE_DMABUF_IMPORT=1. */
-    const char *dmabuf_optin = getenv("BC250_ENABLE_DMABUF_IMPORT");
-    /* PRIME_2 uses VADRMPRIMESurfaceDescriptor. The importer below accepts
-     * only the legacy PRIME descriptor layout. */
-    if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME &&
-        dmabuf_optin && strcmp(dmabuf_optin, "1") == 0 &&
+    const bool opt_in = dmabuf_import_enabled();
+    VASurfaceAttribExternalBuffers translated;
+    const VASurfaceAttribExternalBuffers *ext_bufs = descriptor;
+    uintptr_t prime_fd;
+    if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) {
+        if (!opt_in || !descriptor_is_pointer || !surfaces || num_surfaces != 1 ||
+            !prime2_layout(descriptor, requested_format, width, height,
+                           pixel_format, &translated, &prime_fd))
+            return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+        ext_bufs = &translated;
+        mem_type = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
+    }
+    if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME && opt_in &&
         ext_bufs && ext_bufs->buffers && ext_bufs->num_buffers >= num_surfaces &&
         width > 0 && height > 0 &&
         width <= BC250_MAX_WIDTH && height <= BC250_MAX_HEIGHT) {
