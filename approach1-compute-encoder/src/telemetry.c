@@ -358,8 +358,7 @@ int bc250_telemetry_read(bc250_telemetry_data_t *out_data) {
         return -1;
     }
 
-    const size_t min_v2_size = offsetof(bc250_telemetry_data_t, width);
-    if (st.st_size < (off_t)min_v2_size) {
+    if (st.st_size < BC250_V2_I386_SIZE) {
         close(fd);
         return -1;
     }
@@ -393,15 +392,7 @@ int bc250_telemetry_read(bc250_telemetry_data_t *out_data) {
         if (s1 == s2 && !(s1 & 1u)) {
             munmap(map, map_sz);
             close(fd);
-            if (out_data->magic != BC250_TELEMETRY_MAGIC) return -1;
-            if (out_data->version < 2) return -1;
-            if (out_data->version >= 3 && map_sz < sizeof(bc250_telemetry_data_t)) return -1;
-            out_data->text_summary[sizeof(out_data->text_summary) - 1] = '\0';
-            out_data->process_name[sizeof(out_data->process_name) - 1] = '\0';
-            out_data->tier_name[sizeof(out_data->tier_name) - 1] = '\0';
-            out_data->codec_name[sizeof(out_data->codec_name) - 1] = '\0';
-            out_data->backend_name[sizeof(out_data->backend_name) - 1] = '\0';
-            return 0;
+            return bc250_telemetry_normalize(out_data, map_sz);
         }
     }
 

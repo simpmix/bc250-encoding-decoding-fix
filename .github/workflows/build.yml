@@ -243,6 +243,7 @@ jobs:
         # Copy installer, tools, docs, and audio fix
         cp build_and_install.sh dist/bc250-driver/
         cp -r tools dist/bc250-driver/
+        install -Dm644 approach1-compute-encoder/src/telemetry.h dist/bc250-driver/approach1-compute-encoder/src/telemetry.h
         cp approach1-compute-encoder/build/bc250_stats dist/bc250-driver/tools/ 2>/dev/null || true
         cp -r audio-fix dist/bc250-driver/
         cp -r docs dist/bc250-driver/ 2>/dev/null || true
@@ -304,6 +305,9 @@ jobs:
           libvulkan-dev:i386 \
           libgomp1:i386 \
           libx264-dev:i386
+
+    - name: Read telemetry across i386 and x86_64
+      run: bash approach1-compute-encoder/tests/test_telemetry_multilib.sh
 
     - name: Configure CMake (32-bit)
       # Tests stay off here: the 64-bit job above already runs the full ctest

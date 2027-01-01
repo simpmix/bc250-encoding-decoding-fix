@@ -45,61 +45,9 @@
 
 #include <stdatomic.h>
 
-#if __has_include("telemetry.h")
-#include "telemetry.h"
-typedef bc250_telemetry_data_t bc250_telemetry_layout_t;
-#elif __has_include("../approach1-compute-encoder/src/telemetry.h")
+/* The CLI and driver must use exactly the same wire layout and decoder. */
 #include "../approach1-compute-encoder/src/telemetry.h"
 typedef bc250_telemetry_data_t bc250_telemetry_layout_t;
-#else
-#define BC250_TELEMETRY_MAGIC 0x30353242 /* "B250" */
-#define BC250_TELEMETRY_VERSION 3
-#define BC250_SHM_PATH_DEFAULT "/dev/shm/bc250_stats"
-
-typedef struct {
-    char text_summary[256];
-    uint32_t magic;
-    uint32_t version;
-    uint32_t struct_size;
-    uint32_t pid;
-    char process_name[32];
-    uint32_t sequence;
-    uint64_t timestamp_ns;
-    double last_gpu_latency_ms;
-    double ema_gpu_latency_ms;
-    double last_cpu_latency_ms;
-    double total_frame_latency_ms;
-    double frame_deadline_ms;
-    uint32_t is_async_compute;
-    uint32_t compute_queue_family;
-    uint32_t double_buffered_slot;
-    uint32_t current_tier;
-    char tier_name[24];
-    uint64_t total_frames;
-    uint64_t tier0_frames;
-    uint64_t tier1_frames;
-    uint64_t offload_frames;
-    uint64_t failover_frames;
-    uint64_t dropped_frames_prevented;
-    double target_fps;
-    double measured_fps;
-    uint32_t target_bitrate;
-    uint32_t current_qp;
-    int64_t buffer_fullness;
-    uint32_t jitter_smoothing_active;
-    uint32_t width;
-    uint32_t height;
-    char codec_name[16];
-    char backend_name[24];
-    uint32_t measured_bitrate_bps;
-    uint32_t last_encode_bytes;
-    double max_latency_ms;
-    double p95_latency_ms;
-    double p99_latency_ms;
-    double budget_utilization_pct;
-    uint32_t intra_refresh_active;
-} bc250_telemetry_layout_t;
-#endif
 
 #define SPARKLINE_LEN 32
 
@@ -200,8 +148,7 @@ static int read_telemetry_snapshot(const char *path, bc250_telemetry_layout_t *o
         return -1;
     }
 
-    const size_t min_v2_size = offsetof(bc250_telemetry_layout_t, width);
-    if (st.st_size < (off_t)min_v2_size) {
+    if (st.st_size < BC250_V2_I386_SIZE) {
         close(fd);
         return -1;
     }
@@ -234,14 +181,7 @@ static int read_telemetry_snapshot(const char *path, bc250_telemetry_layout_t *o
         if (s1 == s2 && !(s1 & 1u)) {
             munmap(map, map_sz);
             close(fd);
-            if (out->magic != BC250_TELEMETRY_MAGIC || out->version < 2) return -1;
-            if (out->version >= 3 && map_sz < sizeof(bc250_telemetry_layout_t)) return -1;
-            out->text_summary[sizeof(out->text_summary) - 1] = '\0';
-            out->process_name[sizeof(out->process_name) - 1] = '\0';
-            out->tier_name[sizeof(out->tier_name) - 1] = '\0';
-            out->codec_name[sizeof(out->codec_name) - 1] = '\0';
-            out->backend_name[sizeof(out->backend_name) - 1] = '\0';
-            return 0;
+            return bc250_telemetry_normalize(out, map_sz);
         }
     }
 
@@ -254,10 +194,7 @@ static int read_telemetry_snapshot(const char *path, bc250_telemetry_layout_t *o
     memset(out, 0, sizeof(*out));
     size_t read_bytes = fread(out, 1, sizeof(*out), f);
     fclose(f);
-    const size_t min_v2_size = offsetof(bc250_telemetry_layout_t, width);
-    if (read_bytes < min_v2_size || out->magic != BC250_TELEMETRY_MAGIC || out->version < 2) return -1;
-    if (out->version >= 3 && read_bytes < sizeof(*out)) return -1;
-    return 0;
+    return bc250_telemetry_normalize(out, read_bytes);
 #endif
 }
 
