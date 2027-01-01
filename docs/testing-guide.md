@@ -89,6 +89,16 @@ cmake --build approach1-compute-encoder/build --parallel
 
 The script requires explicit PASS markers for the same-driver DMA-BUF round-trip, foreign-layout NV12 and P010 GPU pixel copies, and the synthetic cross-context fence test for both formats. The fence fixture attaches a second Vulkan device's completion fence to the tested DMA-BUF. To qualify zero-copy with a real compositor or capture producer, separately exercise its exported descriptors, pending writes, consumer pixel correctness, and rejected-import retry through the producer's fallback. A same-driver round-trip or paced FFmpeg upload does not qualify that path.
 
+### Experimental DMA-BUF import
+
+Set `BC250_ENABLE_DMABUF_IMPORT=1` only for the client process. Without it, external imports return `VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE` so clients can retry through their normal upload or EGL blit path. The surface memory-type mask exposes PRIME and PRIME 2 only with the opt-in and Vulkan FD support.
+
+For `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`, provide one `VADRMPRIMESurfaceDescriptor` per call, backed by one explicitly linear object. Use even dimensions, a zero Y offset, and either one composed NV12/P010 layer or separate R8 + GR88 / R16 + GR1616 layers. Both planes must fit the object and match the Vulkan layout. The producer retains its FD. Tiled, unknown-modifier, RGB and multiple-object descriptors must use the fallback path.
+
+Run `ctest --test-dir approach1-compute-encoder/build -V -R VaApiDriverTest` on the board. Look for both `[PASS] PRIME 2 shared object` lines. They check that re-exporting the imported surface after closing the input FD still identifies the same DMA-BUF. This establishes sharing at import. It does not cover later encoder staging or a compositor's capture path.
+
+### Streaming workload
+
 The streaming workload encodes paced 720p synthetic NV12/H.264 and P010/HEVC Main 10 with and without Vulkan contention. It records the selected encoder backend, realized load, rolling encoder p95 and p99 against the target frame period, and the shortfall between generated and strictly decoded frame counts. Percentiles cover the most recent 128 completed frames or fewer for a shorter run. Timing is diagnostic. The shortfall measures missing pictures in the resulting file. Sunshine capture, network, and display drops require their own end-to-end test. Use `BC250_QUALIFY_FPS`, `BC250_QUALIFY_SECONDS`, and `BC250_QUALIFY_DUTY` to change the defaults.
 
 ## 4. Official ITU JCT-VC HEVC Conformance Harness

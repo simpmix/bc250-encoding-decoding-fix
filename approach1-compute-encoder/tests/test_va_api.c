@@ -8,12 +8,84 @@
 #include <assert.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "va_backend.h"
 #include "bitstream.h"
 
 #ifndef VA_RC_ICQ
 #define VA_RC_ICQ 0x00000040
 #endif
+
+/* A re-export must still identify the producer's object. A fresh allocation
+ * followed by a blit would also pass a one-time pixel comparison. */
+static void check_prime2_import(VADriverContextP ctx, VASurfaceID source, unsigned format)
+{
+    const unsigned prime2 = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+    VADRMPRIMESurfaceDescriptor d;
+    VASurfaceAttrib attrs[] = {
+        { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypeInteger, .value.i = prime2 } },
+        { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypePointer, .value.p = &d } },
+    };
+    for (int split = 0; split <= 1; ++split) {
+        unsigned flags = split ? VA_EXPORT_SURFACE_SEPARATE_LAYERS : VA_EXPORT_SURFACE_COMPOSED_LAYERS;
+        VADRMPRIMESurfaceDescriptor original;
+        assert(!ctx->vtable->vaExportSurfaceHandle(ctx, source, prime2, flags, &original));
+        assert(original.num_objects == 1 && original.num_layers == (unsigned)(1 + split));
+        VASurfaceID id = VA_INVALID_ID;
+        d = original;
+        assert(!setenv("BC250_ENABLE_DMABUF_IMPORT", "0", 1));
+        assert(ctx->vtable->vaCreateSurfaces2(ctx, format, d.width, d.height, &id, 1, attrs, 2)
+               == VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+        assert(!setenv("BC250_ENABLE_DMABUF_IMPORT", "1", 1));
+        VASurfaceID batch[2] = { VA_INVALID_ID, VA_INVALID_ID };
+        assert(ctx->vtable->vaCreateSurfaces2(ctx, format, d.width, d.height, batch, 2, attrs, 2)
+               == VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+        assert(batch[0] == VA_INVALID_ID && batch[1] == VA_INVALID_ID);
+        assert(id == VA_INVALID_ID);
+
+#define REJECT_PRIME2(change) do { \
+            d = original; \
+            change; \
+            assert(ctx->vtable->vaCreateSurfaces2(ctx, format, original.width, original.height, \
+                                                  &id, 1, attrs, 2) == VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE); \
+            assert(id == VA_INVALID_ID); \
+        } while (0)
+        REJECT_PRIME2(d.width++);
+        REJECT_PRIME2(d.fourcc = VA_FOURCC_I420);
+        REJECT_PRIME2(d.num_objects = 2);
+        REJECT_PRIME2(d.objects[0].fd = -1);
+        REJECT_PRIME2(d.objects[0].size = UINT32_MAX);
+        REJECT_PRIME2(d.objects[0].size = 1);
+        REJECT_PRIME2(d.objects[0].drm_format_modifier = DRM_FORMAT_MOD_INVALID);
+        REJECT_PRIME2(d.num_layers = 3);
+        REJECT_PRIME2(d.layers[0].offset[0] = 1);
+        REJECT_PRIME2(d.layers[split].drm_format = DRM_FORMAT_XRGB8888);
+        REJECT_PRIME2(d.layers[split].num_planes = 0);
+        REJECT_PRIME2(d.layers[split].object_index[!split] = 1);
+        REJECT_PRIME2(d.layers[split].offset[!split] = 0);
+        REJECT_PRIME2(d.layers[split].pitch[!split] = 0);
+#undef REJECT_PRIME2
+
+        d = original;
+        assert(!ctx->vtable->vaCreateSurfaces2(ctx, format, d.width, d.height, &id, 1, attrs, 2));
+        struct stat before, after;
+        assert(!fstat(original.objects[0].fd, &before));
+        assert(!close(original.objects[0].fd));
+        VADRMPRIMESurfaceDescriptor alias;
+        assert(!ctx->vtable->vaExportSurfaceHandle(ctx, id, prime2, flags, &alias));
+        assert(!fstat(alias.objects[0].fd, &after));
+        assert(before.st_dev == after.st_dev && before.st_ino == after.st_ino);
+        assert(alias.fourcc == original.fourcc && alias.num_layers == original.num_layers);
+        assert(alias.layers[split].offset[!split] == original.layers[split].offset[!split]);
+        assert(alias.layers[split].pitch[!split] == original.layers[split].pitch[!split]);
+        assert(!close(alias.objects[0].fd));
+        assert(!ctx->vtable->vaDestroySurfaces(ctx, &id, 1));
+    }
+    printf("[PASS] PRIME 2 shared object and fallback checks for %s\n",
+           format == VA_RT_FORMAT_YUV420 ? "NV12" : "P010");
+}
 
 struct thread_test_args {
     VADriverContextP ctx;
@@ -160,6 +232,20 @@ int main(void) {
     status = ctx.vtable->vaQuerySurfaceAttributes(&ctx, config_id, surface_attribs, &num_surface_attribs);
     assert(status == VA_STATUS_SUCCESS);
     printf("[PASS] Surface attributes query passed (%u attributes supported)\n", num_surface_attribs);
+
+    bc250_driver_data *driver = ctx.pDriverData;
+    for (int enabled = 0; enabled <= 1; ++enabled) {
+        assert(!setenv("BC250_ENABLE_DMABUF_IMPORT", enabled ? "1" : "0", 1));
+        assert(!ctx.vtable->vaQuerySurfaceAttributes(&ctx, config_id, surface_attribs, &num_surface_attribs));
+        unsigned types = 0;
+        for (unsigned i = 0; i < num_surface_attribs; ++i)
+            if (surface_attribs[i].type == VASurfaceAttribMemoryType)
+                types = surface_attribs[i].value.value.i;
+        assert(types & VA_SURFACE_ATTRIB_MEM_TYPE_VA);
+        assert(!!(types & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) ==
+               (enabled && driver->gpu.get_memory_fd_khr));
+    }
+    assert(!unsetenv("BC250_ENABLE_DMABUF_IMPORT"));
 
     /* 5. Create Surfaces */
     VASurfaceID surfaces[2];
@@ -347,6 +433,7 @@ int main(void) {
     assert(prime_desc.num_layers == 1);
     assert(prime_desc.layers[0].num_planes == 2);
 
+    check_prime2_import(&ctx, surfaces[0], VA_RT_FORMAT_YUV420);
     uintptr_t import_fd = (uintptr_t)prime_desc.objects[0].fd;
     VASurfaceAttribExternalBuffers extbuf;
     memset(&extbuf, 0, sizeof(extbuf));
@@ -591,6 +678,7 @@ int main(void) {
                                                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
                                                0, &p10_desc);
     assert(status == VA_STATUS_SUCCESS);
+    check_prime2_import(&ctx, tall10, VA_RT_FORMAT_YUV420_10);
     import_fd = (uintptr_t)p10_desc.objects[0].fd;
     extbuf.width = 64;
     extbuf.height = 64;
