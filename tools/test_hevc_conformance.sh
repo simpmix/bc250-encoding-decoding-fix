@@ -67,8 +67,22 @@ for z in "$ZIPS"/*.zip; do
         noref=$((noref + 1)); continue
     fi
 
-    # ffmpeg first: if the reference decoder will not take it either, the
-    # stream is outside what this test can say anything about.
+    # FFmpeg rejects unequal component depths before decoding TSUNEQBD.
+    # Compare the complete native-depth output with the published YUV digest.
+    if [[ $name == TSUNEQBD_A_MAIN10* ]]; then
+        digest="${stream%.*}_yuv.md5"
+        if [[ -s $digest ]] && "$BIN" "$stream" "$T/ours.yuv" > "$T/log" 2>&1 &&
+           [[ $(wc -c < "$T/ours.yuv") -eq $((1024 * 768 * 3 * 8)) ]] &&
+           [[ $(md5sum "$T/ours.yuv" | cut -d' ' -f1) == "$(awk 'NR==1 {print $1}' "$digest")" ]]; then
+            printf '  %-34s matches published 10/9-bit YUV digest\n' "$name"
+            ok=$((ok + 1))
+        else
+            printf '  %-34s 10/9-bit YUV digest check failed\n' "$name"
+            wrong=$((wrong + 1))
+        fi
+        continue
+    fi
+
     if ! ffmpeg -v error -y -i "$stream" -f rawvideo "$T/ref.yuv" 2>"$T/fferr" \
        || [ ! -s "$T/ref.yuv" ]; then
         printf '  %-34s ffmpeg will not decode it either\n' "$name"

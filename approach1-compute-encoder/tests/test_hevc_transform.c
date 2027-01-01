@@ -147,6 +147,11 @@ static void at_random(int log2_size, bool usa_dst)
 
 int main(void)
 {
+    uint16_t chroma[16] = { 510, 1, 255 };
+    const int16_t residual[16] = { 8, -3, 1 };
+    hevcd_add((uint8_t *)chroma, 4, 0, 0, residual, 2, 9);
+    if (chroma[0] != 511 || chroma[1] != 0 || chroma[2] != 256) return 1;
+
     printf("the inverse transforms against their own matrices\n");
     impulsi(2, true);
     at_random(2, true);

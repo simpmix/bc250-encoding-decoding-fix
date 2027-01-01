@@ -377,6 +377,15 @@ void hevcd_add(uint8_t *plane, int stride, int x, int y,
                const int16_t *res, int log2_size, int bd)
 {
     const size_t off = (size_t)y * stride + x;
+    if (bd == 9) {
+        /* The ten-bit SIMD kernels saturate at 1023, not 511. */
+        uint16_t *dst = (uint16_t *)plane + off;
+        const int n = 1 << log2_size;
+        for (int r = 0; r < n; r++)
+            for (int c = 0; c < n; c++)
+                dst[r * stride + c] = clip_pixel(dst[r * stride + c] + res[r * n + c], bd);
+        return;
+    }
     if (bd > 8) add_residual_10((uint16_t *)plane + off, stride,
                                 res, log2_size);
     else        add_residual_8(plane + off, stride, res, log2_size);
