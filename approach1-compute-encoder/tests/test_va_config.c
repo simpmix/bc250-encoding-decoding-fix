@@ -1,6 +1,7 @@
 /* bc250-encoding-decoding-fix - VA-API config negotiation tests */
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 #include "va_backend.h"
 
 static void check_unsupported(VADriverContextP ctx, VAProfile profile,
@@ -26,6 +27,14 @@ static void check_supported(VADriverContextP ctx, VAProfile profile,
     assert(bc250_CreateConfig(ctx, profile, entrypoint,
                               &attrib, 1, &id) == VA_STATUS_SUCCESS);
     assert(id != VA_INVALID_ID);
+    if (entrypoint != VAEntrypointEncSlice) {
+        VAConfigAttrib enc[] = {
+            { .type = VAConfigAttribEncMaxSlices }, { .type = VAConfigAttribEncMaxRefFrames },
+            { .type = VAConfigAttribEncPackedHeaders }, { .type = VAConfigAttribEncQualityRange }
+        };
+        assert(bc250_GetConfigAttributes(ctx, profile, entrypoint, enc, 4) == VA_STATUS_SUCCESS);
+        for (int i = 0; i < 4; i++) assert(enc[i].value == VA_ATTRIB_NOT_SUPPORTED);
+    }
     assert(bc250_DestroyConfig(ctx, id) == VA_STATUS_SUCCESS);
 }
 
@@ -125,16 +134,21 @@ int main(void)
     check_advertised_configs(&ctx);
     check_config_attribs(&ctx);
 
-    const VAProfile experimental[] = { VAProfileVP9Profile0, VAProfileAV1Profile0 };
-    for (size_t i = 0; i < sizeof(experimental) / sizeof(experimental[0]); i++)
-        check_unsupported(&ctx, experimental[i], VAEntrypointVLD,
+    const char *settings[] = { NULL, "0", "", "invalid", "1" };
+    for (size_t i = 0; i < sizeof(settings) / sizeof(*settings); ++i) {
+        if (settings[i]) assert(setenv("BC250_EXPERIMENTAL_PROFILES", settings[i], 1) == 0);
+        check_unsupported(&ctx, VAProfileAV1Profile0, VAEntrypointVLD,
                           VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
-
-    assert(setenv("BC250_EXPERIMENTAL_PROFILES", "1", 1) == 0);
-    for (size_t i = 0; i < sizeof(experimental) / sizeof(experimental[0]); i++) {
-        check_supported(&ctx, experimental[i], VAEntrypointVLD);
-        check_unsupported(&ctx, experimental[i], VAEntrypointEncSlice,
-                          VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
+#ifdef BC250_HAVE_VPX
+        if (settings[i] && !strcmp(settings[i], "1")) {
+            check_supported(&ctx, VAProfileVP9Profile0, VAEntrypointVLD);
+            check_unsupported(&ctx, VAProfileVP9Profile0, VAEntrypointEncSlice,
+                              VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
+            continue;
+        }
+#endif
+        check_unsupported(&ctx, VAProfileVP9Profile0, VAEntrypointVLD,
+                          VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
     }
 
     assert(pthread_mutex_destroy(&data->lock) == 0);

@@ -260,6 +260,14 @@ target_link_libraries(bc250_drv_video
     ${BC250_EXTRA_LIBS}
 )
 
+option(BC250_WITH_VPX "Experimental VP9 VA-API decoding via libvpx" OFF)
+if(BC250_WITH_VPX)
+    pkg_check_modules(VPX REQUIRED IMPORTED_TARGET vpx)
+    target_sources(bc250_drv_video PRIVATE src/va_decode_vp9.c)
+    target_compile_definitions(bc250_drv_video PRIVATE BC250_HAVE_VPX)
+    target_link_libraries(bc250_drv_video PkgConfig::VPX)
+endif()
+
 # H.264 through libx264 - see src/encoder_x264.h for why. Optional: without
 # it H.264 is encoded by the compute encoder, as before.
 # Note: encoder_x264.c uses runtime dlopen()/dlsym() probing so bc250_drv_video.so
