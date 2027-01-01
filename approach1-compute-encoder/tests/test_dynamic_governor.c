@@ -515,6 +515,72 @@ static void test_rate_control_motion_masking(void)
     printf("  ✓ Perceptual temporal motion masking verified!\n");
 }
 
+static void test_compute_policy(void)
+{
+    dynamic_governor_t gov;
+    unsetenv("BC250_GOVERNOR_ENABLE");
+    unsetenv("BC250_ENABLE_CPU_ME");
+    unsetenv("BC250_TIER2_ENABLE");
+    unsetenv("BC250_GOVERNOR_HYSTERESIS");
+    dynamic_governor_init_compute(&gov);
+    assert(gov.enabled && gov.cpu_offload_enabled);
+
+    setenv("BC250_GOVERNOR_ENABLE", "false", 1);
+    setenv("BC250_TIER2_ENABLE", "0", 1);
+    dynamic_governor_init_compute(&gov);
+    assert(!gov.enabled && !gov.cpu_offload_enabled);
+    assert(dynamic_governor_update_frame(&gov, 18, 5, 25) == GOV_TIER_0_GPU_FULL);
+    assert(!gov.cpu_retry_frames);
+
+    setenv("BC250_GOVERNOR_ENABLE", "1", 1);
+    setenv("BC250_ENABLE_CPU_ME", "true", 1);
+    dynamic_governor_init_compute(&gov);
+    assert(gov.enabled && gov.cpu_offload_enabled);
+    setenv("BC250_ENABLE_CPU_ME", "0", 1);
+    dynamic_governor_init_compute(&gov);
+    assert(gov.enabled && !gov.cpu_offload_enabled);
+    assert(gov.step_down_hysteresis == 12);
+    gov.allow_failover = false;
+    assert(dynamic_governor_update(&gov, 20) == GOV_TIER_1_GPU_FAST);
+    for (int i = 0; i < 30; ++i)
+        assert(dynamic_governor_update(&gov, 13) == GOV_TIER_1_GPU_FAST);
+
+    setenv("BC250_GOVERNOR_HYSTERESIS", "6", 1);
+    dynamic_governor_init_compute(&gov);
+    assert(gov.step_down_hysteresis == 6);
+    unsetenv("BC250_GOVERNOR_HYSTERESIS");
+    unsetenv("BC250_ENABLE_CPU_ME");
+    unsetenv("BC250_TIER2_ENABLE");
+}
+
+static void test_cpu_search_budget(void)
+{
+    dynamic_governor_t gov;
+    dynamic_governor_init_compute(&gov);
+    dynamic_governor_set_framerate(&gov, 60);
+    gov.allow_failover = false;
+    /* GPU-only misses and on-time CPU work must not suppress offload. */
+    assert(dynamic_governor_update_frame(&gov, 12, 0, 21) == GOV_TIER_2_CPU_OFFLOAD);
+    assert(dynamic_governor_update_frame(&gov, 12, 2, 16) == GOV_TIER_2_CPU_OFFLOAD);
+    assert(!gov.cpu_retry_frames);
+    assert(dynamic_governor_update_frame(&gov, 12, 8, 21) == GOV_TIER_1_GPU_FAST);
+    assert(gov.ema_latency_ms == 12 && gov.peak_latency_ms == 12);
+    assert(gov.deadline_misses == 0);
+    for (int i = 1; i < 12; ++i)
+        assert(dynamic_governor_update(&gov, 18) == GOV_TIER_1_GPU_FAST);
+    assert(dynamic_governor_update(&gov, 18) == GOV_TIER_2_CPU_OFFLOAD);
+    assert(gov.total_offload_frames == 3 && gov.total_tier1_frames == 12);
+
+    gov.allow_failover = true;
+    assert(dynamic_governor_update_frame(&gov, 20, 7, 29) == GOV_TIER_3_FAILOVER);
+    assert(gov.cpu_retry_frames > 0);
+    dynamic_governor_reset(&gov);
+    assert(!gov.cpu_retry_frames);
+    gov.forced_tier = GOV_TIER_2_CPU_OFFLOAD;
+    assert(dynamic_governor_update_frame(&gov, 18, 7, 26) == GOV_TIER_2_CPU_OFFLOAD);
+    assert(!gov.cpu_retry_frames);
+}
+
 int main(void)
 {
     /* The governor is off unless a live streaming server runs it; these
@@ -525,6 +591,8 @@ int main(void)
     printf("BC-250 Dynamic Governor Unit Test\n");
     printf("========================================\n");
 
+    test_compute_policy();
+    test_cpu_search_budget();
     test_governor_transitions();
     test_governor_dwell_gate();
     test_governor_direct_tier0_spike_dwell();

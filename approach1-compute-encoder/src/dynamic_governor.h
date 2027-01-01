@@ -79,6 +79,7 @@ typedef struct {
      * the frame time changed with it. See docs/DEVLOG.md. */
     uint32_t min_dwell_frames;
     uint32_t frames_in_tier;     /* Frames spent in current_tier; the dwell clock. */
+    uint32_t cpu_retry_frames;     /* Non-IDR decisions left before retrying an over-budget CPU search. */
     bool enabled;
     int forced_tier;               /* -1: auto, 0..3: forced via BC250_FORCE_TIER */
     bool cpu_offload_enabled;      /* Default: false; enabled via BC250_ENABLE_CPU_ME=1 */
@@ -89,6 +90,8 @@ typedef struct {
  * Initializes the dynamic governor with default thresholds and hysteresis.
  */
 void dynamic_governor_init(dynamic_governor_t *gov);
+/* H.264 compute/hybrid starts enabled, before applying user overrides. */
+void dynamic_governor_init_compute(dynamic_governor_t *gov);
 
 /**
  * Sets stream framerate and dynamically scales Governor v2 thresholds
@@ -116,6 +119,9 @@ uint32_t dynamic_governor_get_dropped_frames_prevented(const dynamic_governor_t 
  * Returns the active operational tier for the NEXT frame.
  */
 governor_tier_t dynamic_governor_update(dynamic_governor_t *gov, double gpu_latency_ms);
+/* cpu_me_ms is zero if the CPU search did not actually supply vectors. */
+governor_tier_t dynamic_governor_update_frame(dynamic_governor_t *gov, double gpu_latency_ms,
+                                               double cpu_me_ms, double frame_ms);
 
 /**
  * Same as dynamic_governor_update(), for a frame that was emitted WITHOUT its

@@ -2019,7 +2019,7 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
         memset(encoder->cbp_nb, 0xFF, encoder->total_mbs * sizeof(*encoder->cbp_nb));
     }
 
-    dynamic_governor_init(&encoder->governor);
+    dynamic_governor_init_compute(&encoder->governor);
     dynamic_governor_set_framerate(&encoder->governor, (double)encoder->fps);
     cpu_simd_me_config_init(&encoder->me_cfg, width, height);
     encoder->cpu_mvs = calloc(encoder->total_mbs, sizeof(gpu_mv_t));
@@ -2055,9 +2055,6 @@ h264_encoder_t *h264_encoder_create(bc250_gpu_context_t *gpu_ctx,
     if (gpu_only) {
         encoder->governor.enabled = false;
         encoder->governor.cpu_offload_enabled = false;
-    } else {
-        encoder->governor.enabled = true;
-        encoder->governor.cpu_offload_enabled = true;
     }
     fprintf(stderr, "[bc250-h264] Encoder initialized: %ux%u @ %u fps, %u bps, profile %d, backend=%s, entropy=%s, slices=%d, threads=%d, hybrid_governor=%s\n",
             width, height, encoder->fps, bitrate, prof_idc,
@@ -2354,6 +2351,7 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
     if (!encoder || !pending) return -1;
 
     memset(pending, 0, sizeof(*pending));
+    pending->submit_start_ns = bc250_monotonic_ns();
     encoder->last_gpu_submitted = false;
     encoder->last_gpu_slot = -1;
 
@@ -2443,6 +2441,7 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
             (!gpu_ctx->any_surface_exported ||
              gpu_compute_wait_for_image_ready_host(gpu_ctx, input_memory) == 0)) {
 
+            const uint64_t me_start_ns = bc250_monotonic_ns();
             gpu_nv12_layout_t in_layout, ref_layout;
             bool unmap_in = false, unmap_ref = false;
             uint8_t *in_base = gpu_compute_map_surface(gpu_ctx, &input_surface, input_memory, &in_layout, &unmap_in);
@@ -2485,6 +2484,9 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
 
             gpu_compute_unmap_surface(gpu_ctx, gpu_ctx->recon_memory, unmap_ref);
             gpu_compute_unmap_surface(gpu_ctx, input_memory, unmap_in);
+            const uint64_t me_end_ns = bc250_monotonic_ns();
+            if (cpu_mvs && me_start_ns && me_end_ns >= me_start_ns)
+                pending->cpu_me_ms = (double)(me_end_ns - me_start_ns) / 1e6;
         }
 
         /* Visible area from the SPS cropping window (left/top crops are not
@@ -2692,21 +2694,12 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
 {
     if (!encoder || !output_buf || !pending || !pending->valid) return -1;
 
-    /* Opt-in CPU-side timing (BC250_PERF_STATS=1), added for real-time
-     * throughput diagnosis. Two brackets: `frame_t0` covers this entire
-     * function call (wall clock, as seen by the caller - includes the
-     * synchronous GPU dispatch+sync below, all CPU CAVLC/bitstream work,
-     * and rate-control/DPB bookkeeping), while `cavlc_t0` (set later, right
-     * before the per-slice macroblock loop) isolates just the CPU-side
-     * CAVLC entropy coding + bitstream writing, matching gpu_compute.c's
-     * "[BC250_PERF_GPU] ..." lines so the two can be correlated per frame
-     * (both are printed with the same `type=I|P` tag; join on stream order,
-     * since the GPU line is emitted a few lines above this function's own
-     * synchronous gpu_compute_sync() call within the same call). */
+    /* Use this frame's submission timestamp. The finish call alone
+     * omits motion search and GPU dispatch in the split encode path. */
+    double completed_gpu_ms = 0.0;
+    bool gpu_completed = false;
     const char *perf_env = getenv("BC250_PERF_STATS");
     bool perf_stats = perf_env && (strcmp(perf_env, "1") == 0 || strcmp(perf_env, "true") == 0);
-    struct timespec frame_t0;
-    clock_gettime(CLOCK_MONOTONIC, &frame_t0);
 
     /* PERF toggle (BC250_SHADOW_COPY=0 disables), read once per process.
      * See the shadow_copy() call site below and shadow_copy()'s doc comment. */
@@ -2838,10 +2831,8 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
             }
         }
         if (!fake_timeout && gpu_compute_sync_slot(gpu_ctx, pending->gpu_slot) == 0) {
-            double last_gpu_lat = gpu_compute_get_last_latency_ms(gpu_ctx);
-            if (!is_idr) {
-                dynamic_governor_update(&encoder->governor, last_gpu_lat);
-            }
+            completed_gpu_ms = gpu_compute_get_last_latency_ms(gpu_ctx);
+            gpu_completed = true;
         if (ph) {
             clock_gettime(CLOCK_MONOTONIC, &ph_d);
             ph_begin_ms    = (double)(ph_b.tv_sec - ph_a.tv_sec) * 1000.0 +
@@ -3822,17 +3813,19 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
     encoder->poc += 2;
     encoder->frame_count++;
 
-    struct timespec frame_t1;
-    clock_gettime(CLOCK_MONOTONIC, &frame_t1);
-    double wall_ms = (double)(frame_t1.tv_sec - frame_t0.tv_sec) * 1000.0 +
-                     (double)(frame_t1.tv_nsec - frame_t0.tv_nsec) / 1e6;
-    uint64_t wall_t1_ns = (uint64_t)frame_t1.tv_sec * 1000000000ull + (uint64_t)frame_t1.tv_nsec;
+    const uint64_t wall_t1_ns = bc250_monotonic_ns();
+    const double wall_ms = pending->submit_start_ns && wall_t1_ns >= pending->submit_start_ns
+                         ? (double)(wall_t1_ns - pending->submit_start_ns) / 1e6 : 0.0;
+    if (!is_idr && gpu_completed)
+        dynamic_governor_update_frame(&encoder->governor, completed_gpu_ms,
+                                       pending->cpu_me_ms, wall_ms);
     bc250_latency_tracker_record(&encoder->telem_tracker, wall_ms, total_written, wall_t1_ns);
     double p95_ms = 0.0, p99_ms = 0.0, max_ms = 0.0, tracker_fps = 0.0;
     uint32_t meas_bps = 0;
     bc250_latency_tracker_snapshot(&encoder->telem_tracker, &p95_ms, &p99_ms, &max_ms, &tracker_fps, &meas_bps);
 
     bc250_telemetry_data_t telem = {0};
+    telem.last_cpu_latency_ms = pending->cpu_me_ms;
     telem.last_gpu_latency_ms = encoder->governor.last_latency_ms;
     telem.ema_gpu_latency_ms = encoder->governor.ema_latency_ms;
     telem.total_frame_latency_ms = wall_ms;
@@ -3871,9 +3864,9 @@ int h264_encoder_finish_frame(h264_encoder_t *encoder,
 
     if (perf_stats) {
         fprintf(stderr, "[BC250_PERF_FRAME] frame=%u type=%s wall_ms=%.3f bytes=%zu qp=%d "
-                        "meas_fps=%.1f target_bpf=%u\n",
+                        "meas_fps=%.1f target_bpf=%u cpu_me_ms=%.3f\n",
                 encoder->frame_count - 1, is_idr ? "I" : "P", wall_ms, total_written,
-                qp, encoder->rc.measured_fps, encoder->rc.target_bits_per_frame);
+                qp, encoder->rc.measured_fps, encoder->rc.target_bits_per_frame, pending->cpu_me_ms);
     }
 
     /* BC250_DUMP_BITSTREAM=<file>: append every coded frame (diagnosis of

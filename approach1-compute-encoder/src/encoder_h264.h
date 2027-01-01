@@ -71,6 +71,8 @@ typedef struct {
      * gpu_compute_submitted_slot()'s comment for why that mistake is invisible
      * to the mask audit. */
     int      gpu_slot;
+    uint64_t submit_start_ns; /* Per frame, even when two slots overlap. */
+    double   cpu_me_ms;       /* Staging and SIMD search, if used. */
 } h264_pending_frame_t;
 
 /**
